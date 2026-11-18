@@ -1869,6 +1869,20 @@ def query_mongodb():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+@app.route('/api/mongodb/correction_stats/<session_id>')
+def get_mongodb_correction_stats(session_id):
+    """取得整個 Session 的人工訂正統計。"""
+    if not mongo_manager:
+        return jsonify({'error': 'MongoDB 未啟用'}), 503
+
+    try:
+        model = request.args.get('model')
+        stats = mongo_manager.get_session_correction_stats(session_id, model)
+        return jsonify({'success': True, 'correction_stats': stats})
+    except Exception as e:
+        return jsonify({'error': f'取得訂正統計失敗: {e}'}), 500
+
+
 @app.route('/api/mongodb/stats')
 def get_mongodb_stats():
     """取得設備統計資訊"""

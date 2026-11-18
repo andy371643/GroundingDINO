@@ -521,32 +521,53 @@
         margin: -10px 0 20px;
     }
 
-    .infinite-scroll-status {
+    .pagination-bar {
         display: flex;
+        flex-wrap: wrap;
         justify-content: center;
         align-items: center;
-        gap: 8px;
-        margin: 24px 0 10px;
-        text-align: center;
+        gap: 6px;
+        margin: 16px 0;
         color: #475569;
         font-size: 0.9em;
-        min-height: 42px;
     }
 
-    .infinite-scroll-status .spinner {
-        width: 22px;
-        height: 22px;
-        border-width: 3px;
-        margin: 0;
+    .pagination-bar:empty {
+        display: none;
     }
 
-    .load-more-retry {
-        padding: 6px 12px;
-        border: 1px solid #1976d2;
+    .pagination-bar button {
+        min-width: 36px;
+        padding: 6px 10px;
+        border: 1px solid #cbd5e1;
         border-radius: 6px;
         background: white;
         color: #1976d2;
         cursor: pointer;
+    }
+
+    .pagination-bar button:hover:not(:disabled) {
+        background: #e3f2fd;
+    }
+
+    .pagination-bar button.is-active {
+        background: #1976d2;
+        border-color: #1976d2;
+        color: white;
+        cursor: default;
+    }
+
+    .pagination-bar button:disabled:not(.is-active) {
+        color: #94a3b8;
+        cursor: not-allowed;
+    }
+
+    .pagination-bar .pagination-ellipsis {
+        padding: 0 4px;
+    }
+
+    .pagination-bar .pagination-info {
+        margin-left: 10px;
     }
 
     .histogram-timeline-controls {
@@ -804,7 +825,7 @@
 
         <!-- 人工訂正統計面板 -->
         <div style="flex: 1; min-width: 300px; background: #fff3e0; padding: 15px; border-radius: 8px; border-left: 5px solid #ef6c00;">
-            <h4 style="margin-top: 0; font-size: 1.1em; color: #ef6c00;">✍️ 已載入資料人工訂正統計 (FP)</h4>
+            <h4 style="margin-top: 0; font-size: 1.1em; color: #ef6c00;">✍️ 此 Session 人工訂正統計 (FP)</h4>
             <div style="display: flex; gap: 40px; margin-top: 10px;">
                 <div>
                     <div style="font-size: 0.85em; color: #666;">型號訂正次數 (FP)</div>
@@ -865,10 +886,11 @@
 </div>
 
 <div class="medical-values-container" id="medicalValuesContainer" style="display: none;">
+    <nav class="pagination-bar" id="paginationBarTop" aria-label="分頁"></nav>
     <div class="medical-values-list" id="medicalValuesList">
         <!-- 動態生成的醫療數值項目 -->
     </div>
-    <div class="infinite-scroll-status" id="infiniteScrollStatus" aria-live="polite"></div>
+    <nav class="pagination-bar" id="paginationBarBottom" aria-label="分頁"></nav>
 </div>
 
 <div class="histograms-section" id="histogramsSection">
@@ -943,11 +965,8 @@
     let currentPage = 1;
     let pageSize = 12;
     let pagination = { page: 1, page_size: 12, total_items: 0, total_pages: 0 };
-    let isLoadingMore = false;
-    let allItemsLoaded = false;
-    let loadMoreError = null;
+    let isLoadingPage = false;
     let loadGeneration = 0;
-    let infiniteScrollObserver = null;
     let histogramData = [];
     let histogramLoadedModel = null;
     let histogramRequestPromise = null;
@@ -1072,17 +1091,16 @@
             backBtn.href = getDatabaseBackUrl();
         }
 
-        // 從路由或舊版網址參數獲取 session_id；歷史資料一律由第一批開始垂直載入。
+        // 從路由或網址參數獲取 session_id 與頁碼。
         const urlParams = new URLSearchParams(window.location.search);
         sessionId = {{ initial_session_id|tojson }} || urlParams.get('session_id');
         pageSize = Math.min(Math.max(parseInt(urlParams.get('page_size'), 10) || 12, 1), 100);
-        currentPage = 1;
-        setupInfiniteScroll();
+        currentPage = Math.max(parseInt(urlParams.get('page'), 10) || 1, 1);
         
         if (sessionId) {
             document.getElementById('sessionId').textContent = sessionId;
             await loadSessionModels(sessionId);
-            loadMedicalValues(sessionId, currentModel);
+            loadMedicalValues(sessionId, currentModel, currentPage);
             loadGroundTruthEvaluation();
         } else {
             showError('未提供 Session ID');
@@ -1469,6 +1487,7 @@
     async function changeViewModel() {
         currentModel = document.getElementById('globalModelSelect').value;
         currentPage = 1;
+        medicalValuesData = [];
         histogramData = [];
         histogramLoadedModel = null;
         histogramRequestPromise = null;
@@ -1509,66 +1528,63 @@
         document.getElementById('medicalValuesContainer').style.display = 'none';
     }
 
-    function cleanLegacyPaginationUrl() {
+    function syncPageToUrl(page) {
         const url = new URL(window.location.href);
-        url.searchParams.delete('page');
-        url.searchParams.delete('page_size');
+        if (page > 1) {
+            url.searchParams.set('page', String(page));
+        } else {
+            url.searchParams.delete('page');
+        }
+        if (pageSize !== 12) {
+            url.searchParams.set('page_size', String(pageSize));
+        } else {
+            url.searchParams.delete('page_size');
+        }
         window.history.replaceState({}, '', url);
     }
 
-    function setupInfiniteScroll() {
-        const status = document.getElementById('infiniteScrollStatus');
-        infiniteScrollObserver = new IntersectionObserver(entries => {
-            if (entries.some(entry => entry.isIntersecting)) {
-                loadNextPage();
-            }
-        }, { rootMargin: '600px 0px' });
-        infiniteScrollObserver.observe(status);
-    }
-
-    function renderInfiniteScrollStatus() {
-        const status = document.getElementById('infiniteScrollStatus');
-        if (!pagination.total_items) {
-            status.innerHTML = '';
-            return;
+    function getPaginationItems(page, totalPages) {
+        const pages = new Set([1, totalPages]);
+        for (let p = page - 2; p <= page + 2; p++) {
+            if (p >= 1 && p <= totalPages) pages.add(p);
         }
-        if (isLoadingMore) {
-            status.innerHTML = `
-                <div class="spinner"></div>
-                <span>正在載入更多資料（已載入 ${medicalValuesData.length} / ${pagination.total_items} 筆）</span>
-            `;
-        } else if (loadMoreError) {
-            status.innerHTML = `
-                <span>載入更多資料失敗：${escapeHtml(loadMoreError)}</span>
-                <button type="button" class="load-more-retry" onclick="loadNextPage()">重試</button>
-            `;
-        } else if (allItemsLoaded) {
-            status.textContent = `已載入全部 ${pagination.total_items} 筆資料，以上為此病患的歷史統計結果`;
-        } else {
-            status.textContent = `已載入 ${medicalValuesData.length} / ${pagination.total_items} 筆，向下捲動以載入更多`;
-        }
-    }
-
-    function loadNextPage() {
-        if (
-            isLoadingMore ||
-            allItemsLoaded ||
-            !sessionId ||
-            !pagination.total_pages
-        ) return;
-        loadMoreError = null;
-        loadMedicalValues(sessionId, currentModel, currentPage + 1, true);
-    }
-
-    function continueLoadingIfStatusIsVisible() {
-        if (isLoadingMore || allItemsLoaded || loadMoreError) return;
-        window.requestAnimationFrame(() => {
-            const status = document.getElementById('infiniteScrollStatus');
-            const rect = status.getBoundingClientRect();
-            if (rect.top <= window.innerHeight + 600 && rect.bottom >= -600) {
-                loadNextPage();
-            }
+        const sorted = [...pages].sort((a, b) => a - b);
+        const items = [];
+        sorted.forEach((p, index) => {
+            if (index > 0 && p - sorted[index - 1] > 1) items.push(null);
+            items.push(p);
         });
+        return items;
+    }
+
+    function renderPagination() {
+        const totalPages = pagination.total_pages || 0;
+        const html = totalPages ? (() => {
+            const disabled = isLoadingPage ? ' disabled' : '';
+            const pageButtons = getPaginationItems(currentPage, totalPages).map(p => {
+                if (p === null) return '<span class="pagination-ellipsis">…</span>';
+                if (p === currentPage) {
+                    return `<button type="button" class="is-active" disabled aria-current="page">${p}</button>`;
+                }
+                return `<button type="button" onclick="goToPage(${p})"${disabled}>${p}</button>`;
+            }).join('');
+            return `
+                <button type="button" onclick="goToPage(${currentPage - 1})"${currentPage <= 1 ? ' disabled' : disabled}>上一頁</button>
+                ${pageButtons}
+                <button type="button" onclick="goToPage(${currentPage + 1})"${currentPage >= totalPages ? ' disabled' : disabled}>下一頁</button>
+                <span class="pagination-info">第 ${currentPage} / ${totalPages} 頁，共 ${pagination.total_items} 筆</span>
+            `;
+        })() : '';
+        document.getElementById('paginationBarTop').innerHTML = html;
+        document.getElementById('paginationBarBottom').innerHTML = html;
+    }
+
+    async function goToPage(page) {
+        const totalPages = pagination.total_pages || 0;
+        if (!sessionId || isLoadingPage || page < 1 || page > totalPages || page === currentPage) return;
+        await loadMedicalValues(sessionId, currentModel, page);
+        document.getElementById('medicalValuesContainer')
+            .scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
 
     function clearHistograms() {
@@ -1653,18 +1669,13 @@
         }
     }
 
-    async function loadMedicalValues(sessionId, model, page = 1, append = false) {
-        if (append && (isLoadingMore || allItemsLoaded)) return;
-        const generation = append ? loadGeneration : ++loadGeneration;
-        if (!append) {
-            currentPage = 1;
-            medicalValuesData = [];
-            allItemsLoaded = false;
-            loadMoreError = null;
+    async function loadMedicalValues(sessionId, model, page = 1) {
+        const generation = ++loadGeneration;
+        if (medicalValuesData.length === 0) {
             setLoadingState();
         }
-        isLoadingMore = true;
-        renderInfiniteScrollStatus();
+        isLoadingPage = true;
+        renderPagination();
         try {
             const params = new URLSearchParams({
                 page: String(page),
@@ -1685,7 +1696,7 @@
             };
             currentPage = pagination.page;
             pageSize = pagination.page_size;
-            cleanLegacyPaginationUrl();
+            syncPageToUrl(currentPage);
             clearHistograms();
             updateSessionInfo(data);
             document.getElementById('totalRecords').textContent = pagination.total_items;
@@ -1720,13 +1731,10 @@
                     has_glare: !!item.has_glare,
                     has_occlusion: !!item.has_occlusion
                 }));
-                medicalValuesData = append
-                    ? medicalValuesData.concat(loadedItems)
-                    : loadedItems;
-                allItemsLoaded = currentPage >= pagination.total_pages;
+                medicalValuesData = loadedItems;
                 
                 refreshMedicalValuesDisplay();
-                updateCorrectionStats(medicalValuesData);
+                loadCorrectionStats(sessionId);
                 loadDeviceErrorRateStats(sessionId); // 新增：載入設備錯誤率統計
                 if (document.getElementById('showHistogram').checked) {
                     try {
@@ -1743,10 +1751,6 @@
                 document.getElementById('medicalValuesContainer').style.display = 'block';
                 document.getElementById('btnAnalyzeMissing').style.display = 'none';
             } else {
-                if (append) {
-                    allItemsLoaded = true;
-                    return;
-                }
                 medicalValuesData = [];
                 const fs = data.failure_summary;
                 const hadFailures = fs && fs.failed_count > 0;
@@ -1777,20 +1781,15 @@
                 document.getElementById('medicalValuesContainer').style.display = 'none';
                 document.getElementById('btnAnalyzeMissing').style.display = 'inline-block';
                 document.getElementById('histogramTimelineControls').style.display = 'none';
-                updateCorrectionStats([]);
+                renderCorrectionStats({});
             }
         } catch (error) {
             if (generation !== loadGeneration) return;
-            if (append) {
-                loadMoreError = error.message;
-            } else {
-                showError('載入詳細資料失敗: ' + error.message);
-            }
+            showError('載入詳細資料失敗: ' + error.message);
         } finally {
             if (generation === loadGeneration) {
-                isLoadingMore = false;
-                renderInfiniteScrollStatus();
-                continueLoadingIfStatusIsVisible();
+                isLoadingPage = false;
+                renderPagination();
             }
         }
     }
@@ -1918,43 +1917,31 @@
         }
     }
 
-    // 更新訂正統計資訊
-    function updateCorrectionStats(data) {
-        let modelCorrections = 0;
-        let valueCorrections = 0;
-        let totalScreens = data.length;
-        
-        let totalValuesCount = 0;
-        let correctedValuesCount = 0;
-
-        data.forEach(item => {
-            // 檢查型號是否被訂正
-            if (item.corrected_model !== undefined && item.corrected_model !== null && item.corrected_model !== "") {
-                modelCorrections++;
+    // 載入整個 Session 的訂正統計資訊
+    async function loadCorrectionStats(sessionId) {
+        const requestedModel = currentModel;
+        try {
+            const params = new URLSearchParams();
+            if (requestedModel) params.set('model', requestedModel);
+            const response = await fetch(
+                `/api/mongodb/correction_stats/${encodeURIComponent(sessionId)}?${params}`
+            );
+            const data = await response.json();
+            if (!response.ok || !data.success) {
+                throw new Error(data.error || '載入訂正統計失敗');
             }
+            if (requestedModel !== currentModel) return;
+            renderCorrectionStats(data.correction_stats);
+        } catch (error) {
+            console.error('載入訂正統計失敗:', error);
+        }
+    }
 
-            // 計算這張畫面總共有幾個醫療數值欄位
-            if (item.medical_values) {
-                totalValuesCount += Object.keys(item.medical_values).length;
-            }
-
-            // 檢查數值是否被訂正 (只要 corrected_medical_values 中有任何一個非空值)
-            if (item.corrected_medical_values && Object.keys(item.corrected_medical_values).length > 0) {
-                let hasActualCorrection = false;
-                
-                // 檢查每一個被訂正的欄位
-                Object.values(item.corrected_medical_values).forEach(v => {
-                    if (v !== undefined && v !== null && v !== "") {
-                        hasActualCorrection = true;
-                        correctedValuesCount++; // 累加被訂正的具體數值個數
-                    }
-                });
-                
-                if (hasActualCorrection) {
-                    valueCorrections++;
-                }
-            }
-        });
+    function renderCorrectionStats(stats) {
+        const totalScreens = stats.total_screens || 0;
+        const modelCorrections = stats.model_corrections || 0;
+        const totalValuesCount = stats.total_values || 0;
+        const correctedValuesCount = stats.corrected_values || 0;
 
         document.getElementById('modelCorrectionCount').textContent = modelCorrections;
         document.getElementById('valueCorrectionCount').textContent = correctedValuesCount;
@@ -2195,7 +2182,7 @@
                     item.corrected_model = selectedModel;
                     refreshMedicalValuesDisplay();
                     reloadGroundTruthIfSelf();
-                    updateCorrectionStats(medicalValuesData);
+                    loadCorrectionStats(sessionId);
                     loadDeviceErrorRateStats(sessionId); // 新增：型號訂正後重新載入設備統計
                 }
                 closeModelModal();
@@ -2225,7 +2212,7 @@
                     delete item.corrected_medical_values[key];
                     refreshMedicalValuesDisplay();
                     reloadGroundTruthIfSelf();
-                    updateCorrectionStats(medicalValuesData);
+                    loadCorrectionStats(sessionId);
                     loadDeviceErrorRateStats(sessionId);
                 }
             }
@@ -2252,7 +2239,7 @@
                     delete item.corrected_model;
                     refreshMedicalValuesDisplay();
                     reloadGroundTruthIfSelf();
-                    updateCorrectionStats(medicalValuesData);
+                    loadCorrectionStats(sessionId);
                     loadDeviceErrorRateStats(sessionId);
                 }
             }
@@ -2329,7 +2316,7 @@
                         item.corrected_medical_values[key] = newValue.trim();
                         refreshMedicalValuesDisplay();
                         reloadGroundTruthIfSelf();
-                        updateCorrectionStats(medicalValuesData);
+                        loadCorrectionStats(sessionId);
                         loadDeviceErrorRateStats(sessionId); // 新增：訂正後重新載入設備統計
                     }
                 } else {
@@ -2404,7 +2391,7 @@
                     
                     // 重新渲染畫面
                     refreshMedicalValuesDisplay();
-                    updateCorrectionStats(medicalValuesData);
+                    loadCorrectionStats(sessionId);
                 }
                 
                 // 提示使用者

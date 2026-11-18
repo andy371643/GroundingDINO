@@ -783,6 +783,67 @@ security:
             }},
         ]))
 
+    def get_session_correction_stats(self, session_id, model=None):
+        """在 MongoDB 端彙總整個 session 的人工訂正數量。"""
+        empty = {
+            "total_screens": 0,
+            "model_corrections": 0,
+            "total_values": 0,
+            "corrected_values": 0,
+        }
+        if self.db is None:
+            return empty
+        frame_ids = self._get_session_frame_ids(session_id)
+        match = {
+            "frame_result_id": {"$in": frame_ids},
+            "success": True,
+        }
+        if model:
+            match = {"$and": [match, self._direct_llm_model_filter(model)]}
+
+        def as_object_array(field):
+            return {"$cond": [
+                {"$eq": [{"$type": field}, "object"]},
+                {"$objectToArray": field},
+                [],
+            ]}
+
+        rows = list(self.db.screen_analysis.aggregate([
+            {"$match": match},
+            {"$project": {
+                "model_corrected": {"$cond": [
+                    {"$in": [
+                        {"$ifNull": ["$corrected_model", ""]},
+                        ["", None],
+                    ]},
+                    0,
+                    1,
+                ]},
+                "value_count": {"$size": as_object_array("$medical_values")},
+                "corrected_value_count": {"$size": {"$filter": {
+                    "input": as_object_array("$corrected_medical_values"),
+                    "as": "kv",
+                    "cond": {"$not": [
+                        {"$in": [
+                            {"$ifNull": ["$$kv.v", ""]},
+                            ["", None],
+                        ]},
+                    ]},
+                }}},
+            }},
+            {"$group": {
+                "_id": None,
+                "total_screens": {"$sum": 1},
+                "model_corrections": {"$sum": "$model_corrected"},
+                "total_values": {"$sum": "$value_count"},
+                "corrected_values": {"$sum": "$corrected_value_count"},
+            }},
+        ]))
+        if not rows:
+            return empty
+        row = rows[0]
+        return {key: int(row.get(key, 0)) for key in empty}
+
     def get_session_screen_sources_page(self, session_id, page=1, page_size=50):
         """分頁取得批次重新分析需要的最小螢幕來源資料。"""
         if self.db is None:
