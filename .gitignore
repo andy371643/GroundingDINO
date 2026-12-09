@@ -171,3 +171,9 @@ mongosh-2.1.1-linux-x64/
 
 # DevFix runtime worktrees (runtime scratch, never committed)
 .devfix-worktrees/
+
+# Runtime pid files
+*.pid
+
+# query_engine alias tables are source, not data (caught by the data/ rule above)
+!query_engine/nicu_qe/data/
