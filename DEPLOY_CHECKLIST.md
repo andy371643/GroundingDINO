@@ -93,6 +93,27 @@ git diff --stat  <設備commit>  origin/uiagent_with_newwidget        # 動到�
 
 ## 4. 更新步驟（有 git 的設備）
 
+**建議用腳本 `scripts/update_device.sh`**。它會依序：
+1. 列出要更新的內容，問過你才動手
+2. 備份 `device_templates/` 和本機修改
+3. 更新程式
+4. 把 `device_templates/` 還原成設備自己的版本；中途失敗也會自動還原
+5. 列出要裝的依賴、各服務的狀態，以及要重啟的服務
+
+它不會安裝套件，也不會重啟服務。
+
+第一次使用時，設備的 repo 裡還沒有這支腳本，請先這樣抓：
+
+```bash
+cd <repo> && git fetch origin \
+  && git show origin/uiagent_with_newwidget:scripts/update_device.sh > /tmp/update_device.sh \
+  && bash /tmp/update_device.sh
+```
+
+之後更新直接執行 `scripts/update_device.sh`。
+
+想手動操作的話，步驟如下：
+
 ```bash
 cd <repo>
 cp -a device_templates ~/device_templates.bak   # 儀器型號模板不隨部署更新：先備份設備自己的模板
