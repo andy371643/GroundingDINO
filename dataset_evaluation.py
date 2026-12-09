@@ -210,8 +210,17 @@ def _ratio(numerator, denominator):
     return round(numerator / denominator, 4) if denominator else None
 
 
-def compare_entries(reference, candidate):
-    """以標準答案為準逐欄比對，回傳統計結果。"""
+def compare_entries(reference, candidate, corrected_by_screen=None,
+                    confirmed_screen_ids=None, gt_unknown_screens=None):
+    """以標準答案為準逐欄比對，回傳統計結果。
+
+    corrected_by_screen：{screen_id: 套用人工訂正後的 entry}，
+    confirmed_screen_ids：待測 session 中有人工訂正紀錄的 screen_id 集合。
+    兩者用於評分「多偵測」畫面：有人工確認的畫面以訂正值為局部標準答案，
+    比對模型原始輸出，統計進 extra_field_* 並算出 combined_accuracy。
+    gt_unknown_screens：標準答案 session 中辨識為 unknown 且未訂正的畫面
+    （[{minute, bbox}]）；None 表示無法取得（標準答案只剩快照）。
+    """
     by_field = {}
     by_device = {}
     mismatches = []
@@ -225,7 +234,26 @@ def compare_entries(reference, candidate):
         "field_correct": 0,
         "field_wrong": 0,
         "field_missing": 0,
+        "extra_confirmed": 0,
+        "extra_unconfirmed": 0,
+        "extra_field_total": 0,
+        "extra_field_correct": 0,
+        "extra_field_wrong": 0,
+        "extra_field_missing": 0,
     }
+    corrected_by_screen = corrected_by_screen or {}
+    confirmed_screen_ids = confirmed_screen_ids or set()
+
+    def gt_side_status(entry):
+        """多偵測畫面在標準答案 session 那邊的狀態。"""
+        if gt_unknown_screens is None:
+            return "unavailable"
+        bbox = entry.get("bbox")
+        for gt_screen in gt_unknown_screens:
+            if (gt_screen.get("minute") == entry.get("minute")
+                    and same_screen(bbox, gt_screen.get("bbox"))):
+                return "gt_unknown"
+        return "gt_absent"
 
     def add_mismatch(row):
         if len(mismatches) < MAX_DETAIL_ROWS:
@@ -287,13 +315,46 @@ def compare_entries(reference, candidate):
         if key in reference:
             continue
         totals["device_extra"] += 1
-        if len(extra_devices) < MAX_DETAIL_ROWS:
-            entry = candidate[key]
-            extra_devices.append({
-                "minute": entry.get("minute"),
-                "device_key": entry.get("device_key"),
-                "device_name": entry.get("device_name"),
+        entry = candidate[key]
+        screen_id = entry.get("screen_id")
+        corrected_entry = corrected_by_screen.get(screen_id)
+        confirmed = bool(screen_id in confirmed_screen_ids and corrected_entry)
+        row = {
+            "minute": entry.get("minute"),
+            "device_key": entry.get("device_key"),
+            "device_name": entry.get("device_name"),
+            "screen_id": screen_id,
+            "confirmed": confirmed,
+            "gt_status": gt_side_status(entry),
+        }
+        if confirmed:
+            totals["extra_confirmed"] += 1
+            truth_values = corrected_entry.get("values") or {}
+            raw_values = entry.get("values") or {}
+            counts = {"total": 0, "correct": 0, "wrong": 0, "missing": 0}
+            for field, expected in truth_values.items():
+                counts["total"] += 1
+                if field in raw_values:
+                    if values_match(expected, raw_values[field]):
+                        counts["correct"] += 1
+                    else:
+                        counts["wrong"] += 1
+                else:
+                    counts["missing"] += 1
+            totals["extra_field_total"] += counts["total"]
+            totals["extra_field_correct"] += counts["correct"]
+            totals["extra_field_wrong"] += counts["wrong"]
+            totals["extra_field_missing"] += counts["missing"]
+            row.update({
+                "field_total": counts["total"],
+                "field_correct": counts["correct"],
+                "field_wrong": counts["wrong"],
+                "field_missing": counts["missing"],
             })
+        else:
+            totals["extra_unconfirmed"] += 1
+        if len(extra_devices) < MAX_DETAIL_ROWS:
+            extra_devices.append(row)
 
     for stats in by_field.values():
         stats["accuracy"] = _ratio(stats["correct"], stats["total"])
@@ -307,6 +368,13 @@ def compare_entries(reference, candidate):
             totals["field_correct"], totals["field_correct"] + totals["field_wrong"]
         ),
         "device_detection_rate": _ratio(totals["device_matched"], totals["device_total"]),
+        "extra_accuracy": _ratio(
+            totals["extra_field_correct"], totals["extra_field_total"]
+        ),
+        "combined_accuracy": _ratio(
+            totals["field_correct"] + totals["extra_field_correct"],
+            totals["field_total"] + totals["extra_field_total"],
+        ),
         "by_field": by_field,
         "by_device": by_device,
         "mismatches": mismatches,
@@ -455,6 +523,9 @@ def annotate_screens(screens, reference, candidate_entries):
 SUMMED_FIELDS = (
     "device_total", "device_matched", "device_missed", "device_extra",
     "field_total", "field_correct", "field_wrong", "field_missing",
+    "extra_confirmed", "extra_unconfirmed",
+    "extra_field_total", "extra_field_correct",
+    "extra_field_wrong", "extra_field_missing",
 )
 
 
@@ -481,5 +552,12 @@ def aggregate_evaluations(evaluations):
             totals["field_correct"], totals["field_correct"] + totals["field_wrong"]
         ),
         "device_detection_rate": _ratio(totals["device_matched"], totals["device_total"]),
+        "extra_accuracy": _ratio(
+            totals["extra_field_correct"], totals["extra_field_total"]
+        ),
+        "combined_accuracy": _ratio(
+            totals["field_correct"] + totals["extra_field_correct"],
+            totals["field_total"] + totals["extra_field_total"],
+        ),
         "by_field": by_field,
     }

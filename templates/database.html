@@ -463,6 +463,58 @@
         font-size: 0.85em;
         margin-bottom: 12px;
     }
+
+    .dataset-filter-select {
+        padding: 8px 12px;
+        border: 2px solid #e9ecef;
+        border-radius: 8px;
+        font-size: 0.95em;
+        background: #fff;
+        max-width: 240px;
+    }
+
+    .bulk-action-bar {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        background: #fff8e1;
+        border: 1px solid #ffe082;
+        border-radius: 8px;
+        padding: 10px 15px;
+        margin-bottom: 15px;
+    }
+
+    .bulk-action-bar.hidden {
+        display: none;
+    }
+
+    .bulk-action-bar label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 600;
+        cursor: pointer;
+    }
+
+    .bulk-action-bar .bulk-count {
+        color: #666;
+        font-weight: 600;
+    }
+
+    .bulk-action-bar button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+    }
+
+    .session-select-check {
+        width: 20px;
+        height: 20px;
+        margin-right: 10px;
+        flex: 0 0 auto;
+        align-self: center;
+        cursor: pointer;
+    }
 </style>
 {% endblock %}
 
@@ -475,7 +527,16 @@
             <span class="search-icon">🔍</span>
             <input type="text" id="searchInput" placeholder="搜尋名稱、路徑或 ID...">
         </div>
-        
+
+        <!-- 資料集篩選 -->
+        <select id="datasetFilterSelect" class="dataset-filter-select" onchange="loadDatabaseContent()"
+                title="只顯示由該資料集批次分析產生的結果">
+            <option value="">🗂️ 全部資料集</option>
+        </select>
+
+        <!-- 選取模式 -->
+        <button onclick="toggleSelectMode()" id="selectModeBtn" class="btn btn-outline-primary">☑️ 選取模式</button>
+
         <!-- 分頁切換 -->
         <div class="btn-group">
             <button onclick="switchTab('manual')" id="btn-manual" class="btn btn-primary">手動上傳</button>
@@ -490,6 +551,15 @@
             <span>🔄</span> 重新載入
         </button>
     </div>
+</div>
+
+<div id="bulkActionBar" class="bulk-action-bar hidden">
+    <label><input type="checkbox" id="bulkSelectAll" onchange="bulkToggleAll(this.checked)" style="width: 18px; height: 18px;"> 全選</label>
+    <span class="bulk-count" id="bulkCount">已選 0 筆</span>
+    <button class="btn" id="bulkExportBtn" onclick="bulkExport()" disabled>⬇️ 批次匯出 CSV</button>
+    <button class="btn" id="bulkDeleteBtn" onclick="bulkDelete()" disabled
+            style="background: #dc3545; color: white;">🗑️ 批次刪除</button>
+    <button class="btn btn-outline-primary" onclick="toggleSelectMode()">離開選取模式</button>
 </div>
 
 <div id="databaseContent">
@@ -539,17 +609,22 @@
     let currentTab = 'manual';
     let searchTimeout = null;
     let videoCardData = {};
+    let selectMode = false;
+    let selectedSessions = new Set();
+    let lastVideos = [];
 
     // 頁面載入時自動載入資料
     document.addEventListener('DOMContentLoaded', function() {
         const params = new URLSearchParams(window.location.search);
         const tab = params.get('tab');
         const search = params.get('search');
-        
+
         if (search) {
             document.getElementById('searchInput').value = search;
         }
-        
+
+        loadDatasetFilterOptions();
+
         if (tab === 'stream' || tab === 'manual') {
             switchTab(tab);
         } else {
@@ -569,13 +644,128 @@
     // 切換分頁
     function switchTab(tab) {
         currentTab = tab;
-        
+
         // 更新按鈕樣式
         document.getElementById('btn-manual').className = tab === 'manual' ? 'btn btn-primary' : 'btn btn-outline-primary';
         document.getElementById('btn-stream').className = tab === 'stream' ? 'btn btn-primary' : 'btn btn-outline-primary';
-        
+
+        // 資料集篩選與選取模式僅支援手動上傳分頁
+        const isManual = tab === 'manual';
+        document.getElementById('datasetFilterSelect').style.display = isManual ? '' : 'none';
+        document.getElementById('selectModeBtn').style.display = isManual ? '' : 'none';
+        if (!isManual && selectMode) {
+            toggleSelectMode(false);
+        }
+
         // 重新載入資料
         loadDatabaseContent();
+    }
+
+    // 載入資料集篩選選項
+    async function loadDatasetFilterOptions() {
+        try {
+            const response = await fetch('./api/datasets');
+            const data = await response.json();
+            if (!data.success || !Array.isArray(data.data)) return;
+            const select = document.getElementById('datasetFilterSelect');
+            const previous = select.value;
+            select.innerHTML = '<option value="">🗂️ 全部資料集</option>';
+            data.data.forEach(dataset => {
+                const option = document.createElement('option');
+                option.value = dataset.dataset_id;
+                option.textContent = `🗂️ ${dataset.name}`;
+                select.appendChild(option);
+            });
+            if (previous && Array.from(select.options).some(o => o.value === previous)) {
+                select.value = previous;
+            }
+        } catch (error) {
+            console.error('載入資料集清單失敗:', error);
+        }
+    }
+
+    // 選取模式
+    function toggleSelectMode(reload = true) {
+        selectMode = !selectMode;
+        selectedSessions.clear();
+        document.getElementById('selectModeBtn').className =
+            selectMode ? 'btn btn-primary' : 'btn btn-outline-primary';
+        document.getElementById('bulkActionBar').classList.toggle('hidden', !selectMode);
+        updateBulkBar();
+        if (reload) displayVideos(lastVideos);
+    }
+
+    function toggleSessionSelected(sessionId, checked) {
+        if (checked) {
+            selectedSessions.add(sessionId);
+        } else {
+            selectedSessions.delete(sessionId);
+        }
+        updateBulkBar();
+    }
+
+    function bulkToggleAll(checked) {
+        selectedSessions.clear();
+        if (checked) {
+            lastVideos.forEach(video => selectedSessions.add(video.session_id));
+        }
+        document.querySelectorAll('.session-select-check').forEach(cb => {
+            cb.checked = checked;
+        });
+        updateBulkBar();
+    }
+
+    function updateBulkBar() {
+        const count = selectedSessions.size;
+        document.getElementById('bulkCount').textContent = `已選 ${count} 筆`;
+        document.getElementById('bulkExportBtn').disabled = count === 0;
+        document.getElementById('bulkDeleteBtn').disabled = count === 0;
+        const selectAll = document.getElementById('bulkSelectAll');
+        selectAll.checked = lastVideos.length > 0 && count === lastVideos.length;
+    }
+
+    async function bulkDelete() {
+        const sessionIds = Array.from(selectedSessions);
+        if (!sessionIds.length) return;
+        if (!confirm(`⚠️ 確定要刪除選取的 ${sessionIds.length} 筆資料嗎？\n\n相關分析結果與圖像檔案將一併刪除，且無法復原。`)) {
+            return;
+        }
+        const deleteBtn = document.getElementById('bulkDeleteBtn');
+        deleteBtn.disabled = true;
+        deleteBtn.textContent = '🗑️ 刪除中...';
+        let failed = [];
+        for (const sessionId of sessionIds) {
+            try {
+                const response = await fetch(`./api/mongodb/videos/${sessionId}`, { method: 'DELETE' });
+                const data = await response.json();
+                if (!data.success) failed.push(sessionId);
+            } catch (error) {
+                failed.push(sessionId);
+            }
+        }
+        deleteBtn.textContent = '🗑️ 批次刪除';
+        selectedSessions.clear();
+        updateBulkBar();
+        if (failed.length) {
+            alert(`完成，但有 ${failed.length} 筆刪除失敗：\n${failed.join('\n')}`);
+        }
+        loadDatabaseContent();
+    }
+
+    function bulkExport() {
+        const sessionIds = Array.from(selectedSessions);
+        if (!sessionIds.length) return;
+        // 間隔觸發下載，避免瀏覽器擋住多檔同時下載
+        sessionIds.forEach((sessionId, index) => {
+            setTimeout(() => {
+                const link = document.createElement('a');
+                link.href = `./api/mongodb/export/medical_values/${encodeURIComponent(sessionId)}`;
+                link.download = '';
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+            }, index * 800);
+        });
     }
 
     // 載入資料庫內容
@@ -613,8 +803,13 @@
             statusBadge.className = 'status-badge status-connected';
             statusBadge.textContent = `✅ 已連接 (${statusData.database})`;
             
-            // 載入影片記錄 (帶上 type 和 search 參數)
-            const videosResponse = await fetch(`./api/mongodb/videos?type=${currentTab}&search=${encodeURIComponent(searchQuery)}`);
+            // 載入影片記錄 (帶上 type、search 和 dataset_id 參數)
+            const datasetFilter = currentTab === 'manual'
+                ? (document.getElementById('datasetFilterSelect').value || '')
+                : '';
+            const videosUrl = `./api/mongodb/videos?type=${currentTab}&search=${encodeURIComponent(searchQuery)}`
+                + (datasetFilter ? `&dataset_id=${encodeURIComponent(datasetFilter)}` : '');
+            const videosResponse = await fetch(videosUrl);
             const videosData = await videosResponse.json();
             
             if (!videosData.success) {
@@ -639,7 +834,14 @@
     // 顯示影片記錄
     function displayVideos(videos) {
         const contentDiv = document.getElementById('databaseContent');
-        
+        lastVideos = videos || [];
+        // 移除已不在清單中的選取項
+        const visibleIds = new Set(lastVideos.map(v => v.session_id));
+        selectedSessions.forEach(id => {
+            if (!visibleIds.has(id)) selectedSessions.delete(id);
+        });
+        if (selectMode) updateBulkBar();
+
         if (videos.length === 0) {
             contentDiv.innerHTML = `
                 <div class="empty-state">
@@ -717,9 +919,17 @@
                 ? `${video.ground_truth_dataset_name ? `${video.ground_truth_dataset_name} / ` : ''}${video.ground_truth_video_name}`
                 : '';
             
+            const selectBoxHtml = (selectMode && currentTab === 'manual')
+                ? `<input type="checkbox" class="session-select-check"
+                       ${selectedSessions.has(video.session_id) ? 'checked' : ''}
+                       onchange="toggleSessionSelected('${video.session_id}', this.checked)"
+                       onclick="event.stopPropagation()" title="選取這筆資料">`
+                : '';
+
             html += `
                 <div class="video-card">
                     <div class="video-card-header">
+                        ${selectBoxHtml}
                         <div class="video-card-title">
                             <h3 style="display: flex; align-items: center; gap: 10px;">
                                 <span>${currentTab === 'stream' ? '📡 ' : '📹 '}${displayTitle}</span>

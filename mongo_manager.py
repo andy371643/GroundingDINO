@@ -400,7 +400,12 @@ security:
                         "analyzed_at": result.get('capture_timestamp', datetime.now()),
                         "llm_model": llm_model,  # 記錄使用的模型
                         "has_glare": False,
-                        "has_occlusion": False
+                        "has_occlusion": False,
+                        "has_blur": False,
+                        "has_no_screen": False,
+                        "has_unknown_device": False,
+                        "has_other": False,
+                        "quality_note": ""
                     }
                     
                     # 對於 screen，使用 (frame_result_id, original_screen_number, llm_model) 作為唯一標識
@@ -648,6 +653,11 @@ security:
                 "corrected_model": "$screens.corrected_model",
                 "has_glare": "$screens.has_glare",
                 "has_occlusion": "$screens.has_occlusion",
+                "has_blur": "$screens.has_blur",
+                "has_no_screen": "$screens.has_no_screen",
+                "has_unknown_device": "$screens.has_unknown_device",
+                "has_other": "$screens.has_other",
+                "quality_note": "$screens.quality_note",
                 "analyzed_at": "$screens.analyzed_at",
                 "original_image_path": "$frames.original_image_path",
                 "screen_image_path": "$screens.screen_image_path",
@@ -717,6 +727,11 @@ security:
                 "corrected_model": screen.get("corrected_model"),
                 "has_glare": bool(screen.get("has_glare", False)),
                 "has_occlusion": bool(screen.get("has_occlusion", False)),
+                "has_blur": bool(screen.get("has_blur", False)),
+                "has_no_screen": bool(screen.get("has_no_screen", False)),
+                "has_unknown_device": bool(screen.get("has_unknown_device", False)),
+                "has_other": bool(screen.get("has_other", False)),
+                "quality_note": screen.get("quality_note") or "",
                 "analyzed_at": screen.get("analyzed_at"),
                 "original_image_path": frame.get("original_image_path", ""),
                 "screen_image_path": screen.get("screen_image_path", ""),
@@ -1153,18 +1168,26 @@ security:
                 "success": analysis_result.get('success', False),
                 "error_message": analysis_result.get('error') if not analysis_result.get('success') else None,
                 "analyzed_at": datetime.now(),
-                "llm_model": llm_model,
-                "has_glare": False,
-                "has_occlusion": False
+                "llm_model": llm_model
             }
-            
+            # 品質標記只在新文件時設預設值，重新儲存不覆蓋既有的人工標註
+            quality_defaults = {
+                "has_glare": False,
+                "has_occlusion": False,
+                "has_blur": False,
+                "has_no_screen": False,
+                "has_unknown_device": False,
+                "has_other": False,
+                "quality_note": ""
+            }
+
             self.db.screen_analysis.update_one(
                 {
                     "frame_result_id": ObjectId(frame_result_id),
                     "original_screen_number": original_screen_number,
                     "llm_model": llm_model
                 },
-                {"$set": screen_analysis_doc},
+                {"$set": screen_analysis_doc, "$setOnInsert": quality_defaults},
                 upsert=True
             )
             return True
@@ -1225,8 +1248,14 @@ security:
             print(f"❌ 型號訂正失敗: {e}")
             return False
 
-    def update_quality_flags(self, analysis_id, has_glare=None, has_occlusion=None):
-        """更新反光/遮擋人工標註欄位"""
+    QUALITY_FLAG_FIELDS = (
+        "has_glare", "has_occlusion", "has_blur",
+        "has_no_screen", "has_unknown_device", "has_other",
+    )
+
+    def update_quality_flags(self, analysis_id, has_glare=None, has_occlusion=None, has_blur=None,
+                             has_no_screen=None, has_unknown_device=None, has_other=None, quality_note=None):
+        """更新反光/遮擋/模糊/無畫面/未知儀器/其他與註記人工標註欄位"""
         from bson.objectid import ObjectId
         if self.db is None:
             return False
@@ -1237,6 +1266,16 @@ security:
                 set_fields["has_glare"] = bool(has_glare)
             if has_occlusion is not None:
                 set_fields["has_occlusion"] = bool(has_occlusion)
+            if has_blur is not None:
+                set_fields["has_blur"] = bool(has_blur)
+            if has_no_screen is not None:
+                set_fields["has_no_screen"] = bool(has_no_screen)
+            if has_unknown_device is not None:
+                set_fields["has_unknown_device"] = bool(has_unknown_device)
+            if has_other is not None:
+                set_fields["has_other"] = bool(has_other)
+            if quality_note is not None:
+                set_fields["quality_note"] = str(quality_note)
 
             if len(set_fields) == 1:
                 return False
@@ -1249,6 +1288,167 @@ security:
         except Exception as e:
             print(f"❌ 更新畫面品質標註失敗: {e}")
             return False
+
+    def _apply_quality_to_matching_screens(self, video_id, exclude_session_id, minute, bbox, payload):
+        """把品質標記套用到同一部資料集影片其他 session 中，同秒數且同位置的螢幕。"""
+        from screen_bbox import same_screen, valid_bbox
+
+        source_bbox = valid_bbox(bbox)
+        updated = 0
+        sessions = self.db.video_analysis.find(
+            {"dataset_video_id": video_id, "session_id": {"$ne": exclude_session_id}},
+            {"_id": 1},
+        )
+        sync_fields = {
+            **payload,
+            "quality_synced_from_gt": True,
+            "quality_synced_at": datetime.now(),
+        }
+        for video_analysis in sessions:
+            frame_ids = [
+                frame["_id"] for frame in self.db.frame_results.find(
+                    {"video_analysis_id": video_analysis["_id"], "minute": minute},
+                    {"_id": 1},
+                )
+            ]
+            if not frame_ids:
+                continue
+            for target in self.db.screen_analysis.find(
+                {"frame_result_id": {"$in": frame_ids}}, {"bbox": 1}
+            ):
+                if not same_screen(source_bbox, valid_bbox(target.get("bbox"))):
+                    continue
+                self.db.screen_analysis.update_one(
+                    {"_id": target["_id"]}, {"$set": sync_fields}
+                )
+                updated += 1
+        return updated
+
+    def propagate_quality_flags_from_gt(self, analysis_id):
+        """若畫面屬於標準答案 session，把其品質標記同步到同影片的其他 session。回傳同步筆數。"""
+        from bson.objectid import ObjectId
+        if self.db is None:
+            return 0
+        try:
+            screen = self.db.screen_analysis.find_one({"_id": ObjectId(analysis_id)})
+            if not screen:
+                return 0
+            frame = self.db.frame_results.find_one(
+                {"_id": screen.get("frame_result_id")},
+                {"minute": 1, "video_analysis_id": 1},
+            )
+            if not frame:
+                return 0
+            video_analysis = self.db.video_analysis.find_one(
+                {"_id": frame.get("video_analysis_id")}, {"session_id": 1}
+            )
+            if not video_analysis:
+                return 0
+            session_id = video_analysis.get("session_id")
+            dataset_video = self.db.dataset_videos.find_one(
+                {"ground_truth_session_id": session_id}, {"video_id": 1}
+            )
+            if not dataset_video:
+                return 0  # 不是標準答案 session，不傳播
+
+            payload = {
+                field: bool(screen.get(field, False))
+                for field in self.QUALITY_FLAG_FIELDS
+            }
+            payload["quality_note"] = screen.get("quality_note") or ""
+            return self._apply_quality_to_matching_screens(
+                dataset_video["video_id"],
+                exclude_session_id=session_id,
+                minute=frame.get("minute"),
+                bbox=screen.get("bbox"),
+                payload=payload,
+            )
+        except Exception as e:
+            print(f"❌ 同步 GT 品質標記失敗: {e}")
+            return 0
+
+    def apply_gt_quality_flags_to_session(self, session_id, video_id=None):
+        """新 session 分析完成後，自動帶入該影片標準答案 session 的品質標記。回傳帶入筆數。"""
+        from screen_bbox import same_screen, valid_bbox
+        if self.db is None:
+            return 0
+        try:
+            if not video_id:
+                video_analysis = self.db.video_analysis.find_one(
+                    {"session_id": session_id}, {"dataset_video_id": 1}
+                )
+                video_id = video_analysis and video_analysis.get("dataset_video_id")
+            if not video_id:
+                return 0
+            dataset_video = self.db.dataset_videos.find_one(
+                {"video_id": video_id}, {"ground_truth_session_id": 1}
+            )
+            gt_session = dataset_video and dataset_video.get("ground_truth_session_id")
+            if not gt_session or gt_session == session_id:
+                return 0
+
+            gt_va = self.db.video_analysis.find_one({"session_id": gt_session}, {"_id": 1})
+            target_va = self.db.video_analysis.find_one({"session_id": session_id}, {"_id": 1})
+            if not gt_va or not target_va:
+                return 0
+
+            gt_minute_by_frame = {
+                frame["_id"]: frame.get("minute")
+                for frame in self.db.frame_results.find(
+                    {"video_analysis_id": gt_va["_id"]}, {"minute": 1}
+                )
+            }
+            if not gt_minute_by_frame:
+                return 0
+            marked_query = {
+                "frame_result_id": {"$in": list(gt_minute_by_frame)},
+                "$or": (
+                    [{field: True} for field in self.QUALITY_FLAG_FIELDS]
+                    + [{"quality_note": {"$nin": [None, ""]}}]
+                ),
+            }
+            marked = list(self.db.screen_analysis.find(
+                marked_query,
+                {"bbox": 1, "frame_result_id": 1, "quality_note": 1,
+                 **{field: 1 for field in self.QUALITY_FLAG_FIELDS}},
+            ))
+            if not marked:
+                return 0
+
+            target_frames_by_minute = {}
+            for frame in self.db.frame_results.find(
+                {"video_analysis_id": target_va["_id"]}, {"minute": 1}
+            ):
+                target_frames_by_minute.setdefault(frame.get("minute"), []).append(frame["_id"])
+
+            updated = 0
+            synced_at = datetime.now()
+            for source in marked:
+                minute = gt_minute_by_frame.get(source.get("frame_result_id"))
+                frame_ids = target_frames_by_minute.get(minute)
+                if not frame_ids:
+                    continue
+                source_bbox = valid_bbox(source.get("bbox"))
+                payload = {
+                    field: bool(source.get(field, False))
+                    for field in self.QUALITY_FLAG_FIELDS
+                }
+                payload["quality_note"] = source.get("quality_note") or ""
+                payload["quality_synced_from_gt"] = True
+                payload["quality_synced_at"] = synced_at
+                for target in self.db.screen_analysis.find(
+                    {"frame_result_id": {"$in": frame_ids}}, {"bbox": 1}
+                ):
+                    if not same_screen(source_bbox, valid_bbox(target.get("bbox"))):
+                        continue
+                    self.db.screen_analysis.update_one(
+                        {"_id": target["_id"]}, {"$set": payload}
+                    )
+                    updated += 1
+            return updated
+        except Exception as e:
+            print(f"❌ 帶入標準答案品質標記失敗: {e}")
+            return 0
 
     def create_dataset(self, name, description=""):
         """建立可重複使用的影片資料集。"""
@@ -1325,6 +1525,26 @@ security:
             {"$set": {"updated_at": datetime.now()}}
         )
         return video_id
+
+    def rename_dataset_video(self, dataset_id, video_id, new_name):
+        """重新命名資料集內的影片。"""
+        if self.db is None:
+            return False
+        try:
+            result = self.db.dataset_videos.update_one(
+                {"dataset_id": dataset_id, "video_id": video_id},
+                {"$set": {"original_name": new_name}}
+            )
+            if result.matched_count == 0:
+                return False
+            self.db.datasets.update_one(
+                {"dataset_id": dataset_id},
+                {"$set": {"updated_at": datetime.now()}}
+            )
+            return True
+        except Exception as e:
+            print(f"❌ 重新命名資料集影片失敗: {e}")
+            return False
 
     def get_dataset_videos(self, dataset_id):
         """依上傳順序取得資料集中的所有影片。"""
@@ -1607,10 +1827,13 @@ security:
     def evaluate_session(self, session_id, llm_model=None, include_screen_annotations=False):
         """以來源影片（或此 session 被指定的影片）的標準答案比對 session 的模型原始輸出。"""
         from dataset_evaluation import (
+            UNKNOWN_FAMILY,
             annotate_screens,
             build_entries,
+            classify_device,
             compare_entries,
             pair_entries,
+            valid_bbox,
         )
 
         if self.db is None:
@@ -1647,8 +1870,47 @@ security:
 
         screens = self._get_session_screens(session_id, llm_model)
         candidate_groups, _ = build_entries(screens, use_corrections=False)
+
+        # 多偵測畫面的評分資料：套用訂正後的 entry 與有人工訂正紀錄的 screen_id
+        corrected_groups, _ = build_entries(screens, use_corrections=True)
+        corrected_by_screen = {
+            entry.get("screen_id"): entry
+            for entries in corrected_groups.values()
+            for entry in entries
+        }
+        confirmed_screen_ids = {
+            str(screen.get("_id", ""))
+            for screen in screens
+            if screen.get("is_corrected") or screen.get("is_model_corrected")
+            or screen.get("corrected_model")
+            or any(
+                value not in (None, "")
+                for value in (screen.get("corrected_medical_values") or {}).values()
+            )
+        }
+
+        # 標準答案 session 中 unknown 且未訂正的畫面（用來標示多偵測的成因）
+        gt_unknown_screens = None
+        if not gt_info["snapshot_only"]:
+            gt_unknown_screens = []
+            for gt_screen in self._get_session_screens(gt_info["session_id"]):
+                family, _ = classify_device(
+                    gt_screen.get("detected_model"), gt_screen.get("corrected_model")
+                )
+                if family == UNKNOWN_FAMILY:
+                    gt_unknown_screens.append({
+                        "minute": gt_screen.get("minute"),
+                        "bbox": valid_bbox(gt_screen.get("bbox")),
+                    })
+
         reference, candidate = pair_entries(reference, candidate_groups)
-        result = compare_entries(reference, candidate)
+        result = compare_entries(
+            reference,
+            candidate,
+            corrected_by_screen=corrected_by_screen,
+            confirmed_screen_ids=confirmed_screen_ids,
+            gt_unknown_screens=gt_unknown_screens,
+        )
         if include_screen_annotations:
             result["screen_annotations"] = annotate_screens(screens, reference, candidate)
         result.update({
@@ -1704,11 +1966,11 @@ security:
         self.update_dataset_run(run_id, evaluation=aggregate)
         return aggregate
 
-    def get_all_videos(self, source_filter=None, search_query=None):
-        """取得所有影片分析記錄 (支援搜尋)"""
+    def get_all_videos(self, source_filter=None, search_query=None, dataset_id=None):
+        """取得所有影片分析記錄 (支援搜尋與資料集篩選)"""
         if self.db is None:
             return []
-        
+
         query = {}
         if source_filter:
             if source_filter == 'stream':
@@ -1744,6 +2006,14 @@ security:
                 query = {"$and": [query, search_condition]}
             else:
                 query = search_condition
+
+        # 資料集篩選：只顯示由該資料集批次分析產生的 session
+        if dataset_id:
+            dataset_condition = {"dataset_id": dataset_id}
+            if query:
+                query = {"$and": [query, dataset_condition]}
+            else:
+                query = dataset_condition
         
         videos = list(self.db.video_analysis.find(query).sort('timestamp', -1))
         if source_filter != "stream":
@@ -1821,6 +2091,44 @@ security:
             )
 
         return list(grouped.values())
+
+    def get_video_display_info(self, session_id):
+        """取得資料名稱與資料集名稱（供詳情頁「影片資訊」顯示）"""
+        if self.db is None:
+            return {}
+        try:
+            video_analysis = self.db.video_analysis.find_one(
+                {"session_id": session_id},
+                {"video_name": 1, "original_video_name": 1, "dataset_video_id": 1},
+            )
+            if not video_analysis:
+                return {}
+            info = {
+                "video_name": (
+                    video_analysis.get("video_name")
+                    or video_analysis.get("original_video_name")
+                ),
+                "dataset_name": None,
+                "dataset_video_name": None,
+            }
+            dataset_video_id = video_analysis.get("dataset_video_id")
+            if dataset_video_id:
+                dataset_video = self.db.dataset_videos.find_one(
+                    {"video_id": dataset_video_id},
+                    {"dataset_id": 1, "original_name": 1},
+                )
+                if dataset_video:
+                    info["dataset_video_name"] = dataset_video.get("original_name")
+                    dataset = self.db.datasets.find_one(
+                        {"dataset_id": dataset_video.get("dataset_id")},
+                        {"name": 1},
+                    )
+                    if dataset:
+                        info["dataset_name"] = dataset.get("name")
+            return info
+        except Exception as e:
+            print(f"❌ 取得影片顯示資訊失敗: {e}")
+            return {}
 
     def update_video_name(self, session_id, new_name):
         """更新影片/資料名稱"""

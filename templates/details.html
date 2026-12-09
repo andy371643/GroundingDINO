@@ -55,8 +55,14 @@
 
     .info-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        grid-template-columns: repeat(2, 1fr);
         gap: 15px;
+    }
+
+    @media (max-width: 600px) {
+        .info-grid {
+            grid-template-columns: 1fr;
+        }
     }
 
     .info-item {
@@ -756,6 +762,32 @@
         margin-left: 5px;
         border: 1px solid #ffe0b2;
     }
+
+    .btn-save-reanalysis {
+        background: #2e7d32;
+        color: white;
+        border: none;
+        padding: 4px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-size: 0.85em;
+        font-weight: 600;
+        transition: background 0.2s;
+    }
+
+    .btn-save-reanalysis:hover {
+        background: #1b5e20;
+    }
+
+    .btn-save-reanalysis:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+    }
+
+    /* 多偵測畫面（標準答案中沒有的設備）：橘色外框 */
+    .medical-value-item.is-extra-detection {
+        border: 2px solid #fd7e14;
+    }
 </style>
 {% endblock %}
 
@@ -770,9 +802,21 @@
 <div class="video-info" id="videoInfo">
     <h3>影片資訊</h3>
     <div class="info-grid">
+        <div class="info-item" id="videoNameItem" style="display: none;">
+            <span class="info-label">資料名稱</span>
+            <span class="info-value" id="videoNameValue">-</span>
+        </div>
+        <div class="info-item" id="datasetNameItem" style="display: none;">
+            <span class="info-label">資料集</span>
+            <span class="info-value" id="datasetNameValue">-</span>
+        </div>
         <div class="info-item">
             <span class="info-label">查詢 Session</span>
             <span class="info-value" id="sessionId">-</span>
+        </div>
+        <div class="info-item">
+            <span class="info-label">總記錄數</span>
+            <span class="info-value" id="totalRecords">-</span>
         </div>
         <div class="info-item" id="cameraNameItem" style="display: none;">
             <span class="info-label">攝影機名稱</span>
@@ -781,10 +825,6 @@
         <div class="info-item" id="taskNameItem" style="display: none;">
             <span class="info-label">病患 ID</span>
             <span class="info-value" id="taskName">-</span>
-        </div>
-        <div class="info-item">
-            <span class="info-label">總記錄數</span>
-            <span class="info-value" id="totalRecords">-</span>
         </div>
     </div>
 
@@ -1279,7 +1319,10 @@
                 `錯誤 ${result.field_wrong}，缺漏 ${result.field_missing}`],
             ['設備偵測率', formatGtPercent(result.device_detection_rate),
                 `${result.device_matched} / ${result.device_total} 筆（秒數 + 設備）`],
-            ['多偵測的設備', String(result.device_extra), '標準答案中沒有的設備'],
+            ['多偵測的設備', String(result.device_extra),
+                `標準答案中沒有的設備（已人工確認 ${result.extra_confirmed || 0}、未確認 ${result.extra_unconfirmed || 0}）`],
+            ['合併數值正確率', formatGtPercent(result.combined_accuracy),
+                `含多偵測已確認 ${result.extra_confirmed || 0} 筆（${result.extra_field_correct || 0} / ${result.extra_field_total || 0} 值）；分母隨訂正進度變動，不宜跨影片比較`],
         ].map(([label, value, sub]) => `
             <div class="gt-metric">
                 <div class="gt-metric-label">${label}</div>
@@ -1317,10 +1360,19 @@
                 <td class="${row.status === 'wrong' ? 'gt-status-wrong' : 'gt-status-missing'}">${statusLabels[row.status] || row.status}</td>
             </tr>`).join('');
 
+        const gtStatusLabels = {
+            gt_unknown: '🟠 標準答案 Session 有此畫面但型號未訂正',
+            gt_absent: '⚪ 標準答案 Session 沒有這台設備',
+            unavailable: '－ 無法判斷（標準答案只剩快照）',
+        };
         const extraRows = (result.extra_devices || []).map(row => `
             <tr>
                 <td>${formatGtSeconds(row.minute)}</td>
                 <td>${escapeHtml(row.device_name || row.device_key)}</td>
+                <td>${row.confirmed
+                    ? `✅ 已確認（${row.field_correct || 0} / ${row.field_total || 0} 值正確）`
+                    : '未確認（不列入合併正確率）'}</td>
+                <td>${gtStatusLabels[row.gt_status] || '-'}</td>
             </tr>`).join('');
 
         pane.innerHTML = `
@@ -1349,9 +1401,15 @@
                     </table>` : '<div class="gt-pane-meta">全部一致 🎉</div>'}
                 </details>
                 ${extraRows ? `<details class="gt-section">
-                    <summary>多偵測的設備（${result.device_extra} 筆）</summary>
+                    <summary>多偵測的設備（${result.device_extra} 筆，已確認 ${result.extra_confirmed || 0}）</summary>
+                    <div class="gt-pane-meta" style="margin: 8px 0;">
+                        在這個 Session 訂正多偵測畫面的型號／數值後，該畫面會列入「合併數值正確率」。
+                        若它其實是標準答案漏掉的設備，${gtSession
+                            ? `請到<a href="/details/${encodeURIComponent(gtSession)}" target="_blank">標準答案 Session</a>補訂正，下次驗證會自動納入正規比對。`
+                            : '標準答案 Session 已刪除，無法補訂正。'}
+                    </div>
                     <table class="gt-table">
-                        <thead><tr><th>時間</th><th>設備</th></tr></thead>
+                        <thead><tr><th>時間</th><th>設備</th><th>人工確認狀態</th><th>標準答案側狀態</th></tr></thead>
                         <tbody>${extraRows}</tbody>
                     </table>
                 </details>` : ''}
@@ -1667,6 +1725,22 @@
         } else {
             taskNameItem.style.display = 'none';
         }
+        const videoNameItem = document.getElementById('videoNameItem');
+        if (data.video_name) {
+            document.getElementById('videoNameValue').textContent = data.video_name;
+            videoNameItem.style.display = 'block';
+        } else {
+            videoNameItem.style.display = 'none';
+        }
+        const datasetNameItem = document.getElementById('datasetNameItem');
+        if (data.dataset_name || data.dataset_video_name) {
+            const datasetLabel = [data.dataset_name, data.dataset_video_name]
+                .filter(Boolean).join(' / ');
+            document.getElementById('datasetNameValue').textContent = datasetLabel;
+            datasetNameItem.style.display = 'block';
+        } else {
+            datasetNameItem.style.display = 'none';
+        }
     }
 
     async function loadMedicalValues(sessionId, model, page = 1) {
@@ -1729,7 +1803,12 @@
                     analyzed_at: item.analyzed_at, // 保存主機時間
                     llm_model: item.llm_model,
                     has_glare: !!item.has_glare,
-                    has_occlusion: !!item.has_occlusion
+                    has_occlusion: !!item.has_occlusion,
+                    has_blur: !!item.has_blur,
+                    has_no_screen: !!item.has_no_screen,
+                    has_unknown_device: !!item.has_unknown_device,
+                    has_other: !!item.has_other,
+                    quality_note: item.quality_note || ''
                 }));
                 medicalValuesData = loadedItems;
                 
@@ -1984,6 +2063,9 @@
             };
             
             const gtAnnotation = groundTruthAnnotations[item.id];
+            if (gtAnnotation && gtAnnotation.status === 'extra_device') {
+                div.classList.add('is-extra-detection');
+            }
             let valuesHtml = '';
             if (item.medical_values && Object.keys(item.medical_values).length > 0) {
                 valuesHtml = Object.entries(item.medical_values)
@@ -2041,6 +2123,38 @@
                                onchange="toggleQualityMark('${item.id}', 'has_occlusion', this.checked, event)">
                         🧱 有遮擋
                     </label>
+                    <label onclick="event.stopPropagation()">
+                        <input type="checkbox"
+                               ${item.has_blur ? 'checked' : ''}
+                               onchange="toggleQualityMark('${item.id}', 'has_blur', this.checked, event)">
+                        🌫️ 畫面模糊
+                    </label>
+                    <span style="flex-basis: 100%; height: 0; margin: 0;"></span>
+                    <label onclick="event.stopPropagation()">
+                        <input type="checkbox"
+                               ${item.has_no_screen ? 'checked' : ''}
+                               onchange="toggleQualityMark('${item.id}', 'has_no_screen', this.checked, event)">
+                        📵 無畫面
+                    </label>
+                    <label onclick="event.stopPropagation()">
+                        <input type="checkbox"
+                               ${item.has_unknown_device ? 'checked' : ''}
+                               onchange="toggleQualityMark('${item.id}', 'has_unknown_device', this.checked, event)">
+                        ❓ 未知儀器
+                    </label>
+                    <label onclick="event.stopPropagation()">
+                        <input type="checkbox"
+                               ${item.has_other ? 'checked' : ''}
+                               onchange="toggleQualityMark('${item.id}', 'has_other', this.checked, event)">
+                        📌 其他
+                    </label>
+                    <input type="text" class="quality-note-input"
+                           value="${escapeHtml(item.quality_note || '').replace(/"/g, '&quot;')}"
+                           placeholder="📝 註記..."
+                           onclick="event.stopPropagation()"
+                           onkeydown="if (event.key === 'Enter') this.blur()"
+                           onchange="saveQualityNote('${item.id}', this, event)"
+                           style="flex: 1 1 100%; min-width: 150px; padding: 4px 8px; border: 1px solid #ccc; border-radius: 6px; font-size: 0.85em;">
                 </div>
             `;
             
@@ -2095,7 +2209,10 @@
                 </div>
                 ${renderGroundTruthComparison(item, gtAnnotation)}
                 ${qualityHtml}
-                ${item.is_resent ? '<div style="margin-top:5px; text-align:right;"><span class="new-result-tag">✨ 最新重送結果 (未存檔)</span></div>' : ''}
+                ${item.is_resent ? `<div style="margin-top:5px; display:flex; gap:8px; justify-content:flex-end; align-items:center;">
+                    <span class="new-result-tag">✨ 最新重送結果 (未存檔)</span>
+                    ${item.pending_reanalysis ? `<button class="btn-save-reanalysis" onclick="saveReanalysis('${item.id}', event)">💾 儲存此結果</button>` : ''}
+                </div>` : ''}
             `;
             
             container.appendChild(div);
@@ -2248,19 +2365,59 @@
         }
     }
 
+    const QUALITY_FLAG_FIELDS = [
+        'has_glare', 'has_occlusion', 'has_blur',
+        'has_no_screen', 'has_unknown_device', 'has_other'
+    ];
+
     async function toggleQualityMark(analysisId, field, checked, event) {
         event.stopPropagation();
         const item = medicalValuesData.find(i => i.id === analysisId);
         if (!item) return;
+        if (!QUALITY_FLAG_FIELDS.includes(field)) return;
 
-        const previousGlare = !!item.has_glare;
-        const previousOcclusion = !!item.has_occlusion;
+        const previousFlags = {};
+        QUALITY_FLAG_FIELDS.forEach(f => { previousFlags[f] = !!item[f]; });
 
-        if (field === 'has_glare') {
-            item.has_glare = checked;
-        } else if (field === 'has_occlusion') {
-            item.has_occlusion = checked;
+        item[field] = checked;
+
+        const rollback = () => {
+            QUALITY_FLAG_FIELDS.forEach(f => { item[f] = previousFlags[f]; });
+            refreshMedicalValuesDisplay();
+        };
+
+        try {
+            const payload = { analysis_id: analysisId };
+            QUALITY_FLAG_FIELDS.forEach(f => { payload[f] = !!item[f]; });
+            const response = await fetch('/api/mongodb/mark_quality/', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const data = await response.json();
+            if (!data.success) {
+                rollback();
+                alert('更新畫面品質標註失敗: ' + (data.error || '未知錯誤'));
+            } else if (data.propagated_count > 0) {
+                showDetailsAlert(`✅ 品質標記已同步到同影片其他 Session 的 ${data.propagated_count} 筆畫面（此為標準答案 Session）`, 'info');
+            }
+        } catch (error) {
+            rollback();
+            alert('更新畫面品質標註失敗: ' + error.message);
         }
+    }
+
+    async function saveQualityNote(analysisId, inputEl, event) {
+        if (event) event.stopPropagation();
+        const item = medicalValuesData.find(i => i.id === analysisId);
+        if (!item) return;
+
+        const newNote = inputEl.value.trim();
+        const previousNote = item.quality_note || '';
+        if (newNote === previousNote) return;
+
+        item.quality_note = newNote;
 
         try {
             const response = await fetch('/api/mongodb/mark_quality/', {
@@ -2268,23 +2425,22 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     analysis_id: analysisId,
-                    has_glare: !!item.has_glare,
-                    has_occlusion: !!item.has_occlusion
+                    quality_note: newNote
                 })
             });
 
             const data = await response.json();
             if (!data.success) {
-                item.has_glare = previousGlare;
-                item.has_occlusion = previousOcclusion;
-                refreshMedicalValuesDisplay();
-                alert('更新畫面品質標註失敗: ' + (data.error || '未知錯誤'));
+                item.quality_note = previousNote;
+                inputEl.value = previousNote;
+                alert('更新註記失敗: ' + (data.error || '未知錯誤'));
+            } else if (data.propagated_count > 0) {
+                showDetailsAlert(`✅ 註記已同步到同影片其他 Session 的 ${data.propagated_count} 筆畫面（此為標準答案 Session）`, 'info');
             }
         } catch (error) {
-            item.has_glare = previousGlare;
-            item.has_occlusion = previousOcclusion;
-            refreshMedicalValuesDisplay();
-            alert('更新畫面品質標註失敗: ' + error.message);
+            item.quality_note = previousNote;
+            inputEl.value = previousNote;
+            alert('更新註記失敗: ' + error.message);
         }
     }
 
@@ -2388,7 +2544,10 @@
                     medicalValuesData[itemIndex].medical_values = newMedicalValues;
                     medicalValuesData[itemIndex].model = newModel;
                     medicalValuesData[itemIndex].is_resent = true; // 標記為已重送分析
-                    
+                    // 暫存完整結果與使用的模型，供「儲存此結果」按鈕存回資料庫
+                    medicalValuesData[itemIndex].pending_reanalysis = data;
+                    medicalValuesData[itemIndex].pending_reanalysis_model = currentModel;
+
                     // 重新渲染畫面
                     refreshMedicalValuesDisplay();
                     loadCorrectionStats(sessionId);
@@ -2407,6 +2566,46 @@
             if (btn && document.body.contains(btn)) {
                 btn.innerHTML = originalText;
                 btn.disabled = false;
+            }
+        }
+    }
+
+    // 把剛才重新分析的結果存回資料庫（不重跑 LLM）
+    async function saveReanalysis(itemId, event) {
+        event.stopPropagation();
+        const item = medicalValuesData.find(i => i.id === itemId);
+        if (!item || !item.pending_reanalysis) return;
+
+        const btn = event.currentTarget;
+        btn.disabled = true;
+        btn.textContent = '💾 儲存中...';
+
+        try {
+            const response = await fetch('/api/mongodb/save_reanalysis/', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    frame_result_id: item.frame_result_id,
+                    original_screen_number: item.original_screen_number,
+                    screen_number: item.screen_number,
+                    image_path: item.screen_image_path || item.screen_image_path_for_vlm || '',
+                    analysis_result: item.pending_reanalysis,
+                    llm_model: item.pending_reanalysis_model || currentModel
+                })
+            });
+            const data = await response.json();
+            if (!data.success) throw new Error(data.error || '未知錯誤');
+
+            delete item.pending_reanalysis;
+            delete item.pending_reanalysis_model;
+            item.is_resent = false;
+            showDetailsAlert('✅ 重新分析結果已儲存至資料庫', 'success');
+            await loadMedicalValues(sessionId, currentModel, currentPage);
+        } catch (error) {
+            alert('儲存失敗: ' + error.message);
+            if (btn && document.body.contains(btn)) {
+                btn.disabled = false;
+                btn.textContent = '💾 儲存此結果';
             }
         }
     }

@@ -109,6 +109,52 @@
         flex: 0 0 auto;
     }
 
+    .dataset-run-buttons {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        flex: 0 0 auto;
+    }
+
+    .dataset-video-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 2px 0;
+    }
+
+    .dataset-video-row span {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .dataset-video-rename {
+        background: none;
+        border: none;
+        cursor: pointer;
+        font-size: 0.9em;
+        padding: 2px 4px;
+        border-radius: 4px;
+    }
+
+    .dataset-video-rename:hover {
+        background: #eef2f7;
+    }
+
+    .dataset-video-select-all {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-bottom: 4px;
+        margin-bottom: 4px;
+        border-bottom: 1px solid #e2e8f0;
+        font-size: 0.85em;
+        color: #475569;
+    }
+
     .dataset-card-list {
         min-height: 120px;
         max-height: 240px;
@@ -956,7 +1002,10 @@
                     </label>
                 </div>
                 <div class="dataset-run-row">
-                    <button type="button" class="btn" id="runDatasetBtn" title="執行整個資料集" aria-label="執行整個資料集">🚀 開始處理</button>
+                    <div class="dataset-run-buttons">
+                        <button type="button" class="btn" id="runDatasetBtn" title="執行整個資料集" aria-label="執行整個資料集">🚀 跑全部</button>
+                        <button type="button" class="btn" id="runSelectedVideosBtn" disabled title="只分析勾選的影片" aria-label="只分析勾選的影片">▶ 跑選取影片</button>
+                    </div>
                     <div id="datasetVideoList" class="dataset-video-list">請先選擇資料集</div>
                 </div>
                 <div id="datasetLatestRun" class="dataset-evaluation hidden"></div>
@@ -1438,10 +1487,20 @@
             && (status.results && status.results.length > 0);
     }
 
+    let lastDeviceNotice = null;
+    function maybeShowDeviceNotice(notice) {
+        // GPU 自動切換為 CPU 時提示使用者（同一訊息只顯示一次）
+        if (notice && notice !== lastDeviceNotice) {
+            lastDeviceNotice = notice;
+            showMessage(notice, 'warning');
+        }
+    }
+
     async function pollStatusOnce() {
         const response = await fetch('./status/');
         const status = await response.json();
         updateStatus(status);
+        maybeShowDeviceNotice(status.device_notice);
         return status;
     }
 
@@ -1748,23 +1807,111 @@
             runButton.disabled = result.data.length === 0;
             if (!result.data.length) {
                 list.textContent = '這個資料集尚未加入影片';
+                updateRunSelectedState();
                 return;
             }
             list.innerHTML = '';
+
+            const selectAllRow = document.createElement('div');
+            selectAllRow.className = 'dataset-video-select-all';
+            const selectAllCheckbox = document.createElement('input');
+            selectAllCheckbox.type = 'checkbox';
+            selectAllCheckbox.id = 'datasetSelectAllVideos';
+            selectAllCheckbox.addEventListener('change', () => {
+                list.querySelectorAll('.dataset-video-check').forEach(cb => {
+                    cb.checked = selectAllCheckbox.checked;
+                });
+                updateRunSelectedState();
+            });
+            const selectAllLabel = document.createElement('label');
+            selectAllLabel.setAttribute('for', 'datasetSelectAllVideos');
+            selectAllLabel.textContent = '全選';
+            selectAllLabel.style.cursor = 'pointer';
+            selectAllRow.appendChild(selectAllCheckbox);
+            selectAllRow.appendChild(selectAllLabel);
+            list.appendChild(selectAllRow);
+
             result.data.forEach((video, index) => {
                 const row = document.createElement('div');
+                row.className = 'dataset-video-row';
                 const sizeMb = Number(video.size_bytes || 0) / (1024 * 1024);
                 const groundTruthMark = video.ground_truth_session_id ? '　⭐ 已設定標準答案' : '';
-                row.textContent = `${index + 1}. ${video.original_name}（${sizeMb.toFixed(1)} MB）${groundTruthMark}`;
+
+                const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox';
+                checkbox.className = 'dataset-video-check';
+                checkbox.value = video.video_id;
+                checkbox.addEventListener('change', updateRunSelectedState);
+
+                const label = document.createElement('span');
+                const labelText = `${index + 1}. ${video.original_name}（${sizeMb.toFixed(1)} MB）${groundTruthMark}`;
+                label.textContent = labelText;
+                label.title = labelText;
+
+                const renameBtn = document.createElement('button');
+                renameBtn.type = 'button';
+                renameBtn.className = 'dataset-video-rename';
+                renameBtn.textContent = '✏️';
+                renameBtn.title = '重新命名影片';
+                renameBtn.addEventListener('click', () =>
+                    renameDatasetVideo(datasetId, video.video_id, video.original_name));
+
+                row.appendChild(checkbox);
+                row.appendChild(label);
+                row.appendChild(renameBtn);
                 list.appendChild(row);
             });
+            updateRunSelectedState();
         } catch (error) {
             if (document.getElementById('datasetSelect').value !== datasetId) {
                 return;
             }
             list.textContent = '影片清單載入失敗';
             runButton.disabled = true;
+            updateRunSelectedState();
             showMessage(error.message, 'error');
+        }
+    }
+
+    function getSelectedDatasetVideoIds() {
+        return Array.from(
+            document.querySelectorAll('#datasetVideoList .dataset-video-check:checked')
+        ).map(cb => cb.value);
+    }
+
+    function updateRunSelectedState() {
+        const button = document.getElementById('runSelectedVideosBtn');
+        if (!button) return;
+        const allChecks = document.querySelectorAll('#datasetVideoList .dataset-video-check');
+        const selectedCount = getSelectedDatasetVideoIds().length;
+        button.disabled = selectedCount === 0;
+        button.textContent = selectedCount > 0
+            ? `▶ 跑選取影片（${selectedCount}）`
+            : '▶ 跑選取影片';
+        const selectAll = document.getElementById('datasetSelectAllVideos');
+        if (selectAll) {
+            selectAll.checked = allChecks.length > 0 && selectedCount === allChecks.length;
+        }
+    }
+
+    async function renameDatasetVideo(datasetId, videoId, currentName) {
+        const newName = prompt('請輸入新的影片名稱:', currentName);
+        if (newName === null) return;
+        const trimmed = newName.trim();
+        if (!trimmed || trimmed === currentName) return;
+        try {
+            await readJsonResponse(await fetch(
+                `/api/datasets/${encodeURIComponent(datasetId)}/videos/${encodeURIComponent(videoId)}`,
+                {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ new_name: trimmed }),
+                }
+            ));
+            showMessage('影片名稱更新成功', 'success');
+            await loadDatasetVideos();
+        } catch (error) {
+            showMessage('影片改名失敗: ' + error.message, 'error');
         }
     }
 
@@ -1804,9 +1951,20 @@
             showMessage('請選擇至少一部影片', 'error');
             return;
         }
-        const formData = new FormData();
         const selectedFiles = Array.from(fileInput.files);
-        selectedFiles.forEach(file => formData.append('videos', file));
+        // 伺服器的 MAX_CONTENT_LENGTH 限制的是「整個請求」，所以每部影片各自送一個請求；
+        // 預留 1MB 給 multipart 標頭。
+        const MAX_SINGLE_VIDEO_BYTES = 2000 * 1024 * 1024 - 1024 * 1024;
+        const oversized = selectedFiles.filter(file => file.size > MAX_SINGLE_VIDEO_BYTES);
+        if (oversized.length) {
+            showMessage(
+                '以下影片超過 2GB 上傳上限，請壓縮或分割後重試：' +
+                oversized.map(file => `${file.name} (${(file.size / 1024 ** 3).toFixed(2)} GB)`).join('、'),
+                'error'
+            );
+            return;
+        }
+        const totalBytes = selectedFiles.reduce((sum, file) => sum + file.size, 0) || 1;
         const addButtons = Array.from(document.querySelectorAll('.dataset-card-add'));
         addButtons.forEach(button => { button.disabled = true; });
         const targetCard = Array.from(document.querySelectorAll('.dataset-card'))
@@ -1826,21 +1984,42 @@
         const videoList = document.getElementById('datasetVideoList');
         videoList.textContent = `正在上傳 ${selectedFiles.length} 部影片，請稍候…`;
         videoList.classList.add('is-uploading');
+        let addedCount = 0;
+        let uploadedBytes = 0;
+        let currentFile = null;
         try {
-            const result = await uploadDatasetFilesWithProgress(
-                datasetId,
-                formData,
-                percent => {
-                    if (cardProgressBar) cardProgressBar.style.width = `${percent}%`;
-                    videoList.textContent = `正在上傳 ${selectedFiles.length} 部影片：${percent}%`;
-                }
-            );
+            for (const [index, file] of selectedFiles.entries()) {
+                currentFile = file;
+                const formData = new FormData();
+                formData.append('videos', file);
+                const result = await uploadDatasetFilesWithProgress(
+                    datasetId,
+                    formData,
+                    percent => {
+                        const overall = Math.round(
+                            ((uploadedBytes + file.size * percent / 100) / totalBytes) * 100
+                        );
+                        if (cardProgressBar) cardProgressBar.style.width = `${overall}%`;
+                        videoList.textContent =
+                            `正在上傳第 ${index + 1}/${selectedFiles.length} 部影片：${overall}%`;
+                    }
+                );
+                addedCount += result.count;
+                uploadedBytes += file.size;
+            }
             fileInput.value = '';
             await loadDatasets(datasetId);
-            showMessage(`已加入 ${result.count} 部影片`, 'success');
+            showMessage(`已加入 ${addedCount} 部影片`, 'success');
         } catch (error) {
-            await loadDatasetVideos();
-            showMessage('加入影片失敗: ' + error.message, 'error');
+            fileInput.value = '';
+            if (addedCount) {
+                await loadDatasets(datasetId);
+            } else {
+                await loadDatasetVideos();
+            }
+            const failedName = currentFile ? `「${currentFile.name}」` : '';
+            const partial = addedCount ? `（已成功加入 ${addedCount} 部，其餘未上傳）` : '';
+            showMessage(`加入影片失敗${failedName}: ${error.message}${partial}`, 'error');
         } finally {
             pendingDatasetUploadId = null;
             videoList.classList.remove('is-uploading');
@@ -1860,6 +2039,10 @@
     function startDatasetPolling(runId) {
         currentDatasetRunId = runId;
         datasetPollingFailures = 0;
+        // 重設右側處理狀態面板，讓批次的即時畫面與數值能跟著顯示
+        clearUploadStopped();
+        currentSessionId = null;
+        lastResultsLength = 0;
         activateSourceTab('dataset');
         sessionStorage.setItem(DATASET_RUN_KEY, runId);
         document.getElementById('datasetBatchStatus').classList.remove('hidden');
@@ -1880,6 +2063,19 @@
             ]);
             const run = runResult.data;
             datasetPollingFailures = 0;
+            maybeShowDeviceNotice(runResult.device_notice || videoStatus.device_notice);
+
+            // 批次進行中：右側「處理狀態」面板跟著目前影片即時更新畫面與數值。
+            // 批次每部影片的 session_id 不同，切換影片時重設追蹤狀態。
+            if (run.status === 'running' && videoStatus.session_id) {
+                clearUploadStopped();
+                if (currentSessionId !== videoStatus.session_id) {
+                    currentSessionId = videoStatus.session_id;
+                    lastResultsLength = 0;
+                    setProcessingViewVisible(true);
+                }
+                updateStatus(videoStatus, true);
+            }
             const finished = (run.completed_videos || 0) + (run.failed_videos || 0);
             const currentFraction = run.status === 'running' && videoStatus.is_processing
                 ? (Number(videoStatus.progress_percentage || 0) / 100)
@@ -1917,6 +2113,7 @@
                 if (datasetPollingInterval) clearInterval(datasetPollingInterval);
                 datasetPollingInterval = null;
                 document.getElementById('runDatasetBtn').disabled = false;
+                updateRunSelectedState();
                 showMessage('連續無法讀取批次進度: ' + error.message, 'error');
             }
         } finally {
@@ -2053,7 +2250,7 @@
         }
     }
 
-    async function runSelectedDataset() {
+    async function runSelectedDataset(videoIds = null) {
         const datasetId = document.getElementById('datasetSelect').value;
         const provider = document.getElementById('datasetProviderSelect').value;
         const model = document.getElementById('datasetModelSelect').value;
@@ -2068,19 +2265,25 @@
             return;
         }
         const button = document.getElementById('runDatasetBtn');
+        const selectedButton = document.getElementById('runSelectedVideosBtn');
         button.disabled = true;
+        selectedButton.disabled = true;
         try {
+            const payload = {
+                provider,
+                model,
+                api_key: apiKey,
+                remove_screen_content: document.getElementById('datasetRemoveScreenContent').checked,
+            };
+            if (Array.isArray(videoIds) && videoIds.length) {
+                payload.video_ids = videoIds;
+            }
             const result = await readJsonResponse(await fetch(
                 `/api/datasets/${encodeURIComponent(datasetId)}/run`,
                 {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        provider,
-                        model,
-                        api_key: apiKey,
-                        remove_screen_content: document.getElementById('datasetRemoveScreenContent').checked,
-                    }),
+                    body: JSON.stringify(payload),
                 }
             ));
             document.getElementById('stopDatasetBtn').disabled = false;
@@ -2089,7 +2292,17 @@
         } catch (error) {
             showMessage('啟動資料集失敗: ' + error.message, 'error');
             button.disabled = false;
+            updateRunSelectedState();
         }
+    }
+
+    function runSelectedVideosOnly() {
+        const videoIds = getSelectedDatasetVideoIds();
+        if (!videoIds.length) {
+            showMessage('請先勾選要分析的影片', 'error');
+            return;
+        }
+        runSelectedDataset(videoIds);
     }
 
     async function stopDatasetRun() {
@@ -2130,7 +2343,8 @@
                 uploadDatasetVideos(pendingDatasetUploadId);
             }
         });
-        document.getElementById('runDatasetBtn').addEventListener('click', runSelectedDataset);
+        document.getElementById('runDatasetBtn').addEventListener('click', () => runSelectedDataset());
+        document.getElementById('runSelectedVideosBtn').addEventListener('click', runSelectedVideosOnly);
         document.getElementById('stopDatasetBtn').addEventListener('click', stopDatasetRun);
         document.getElementById('newDatasetName').addEventListener('keydown', event => {
             if (event.key === 'Enter') createDataset();
@@ -2228,7 +2442,7 @@
     }
 
     // 更新狀態顯示
-    function updateStatus(status) {
+    function updateStatus(status, fromDatasetRun = false) {
         if (isUploadStopped()) {
             return;
         }
@@ -2265,6 +2479,11 @@
             );
         }
 
+        if (fromDatasetRun) {
+            // 批次模式：完成與錯誤訊息由批次摘要負責，這裡只做即時進度與數值更新
+            return;
+        }
+
         if (status.error) {
             showMessage('處理錯誤: ' + status.error, 'error');
             clearUploadSession();
@@ -2274,7 +2493,7 @@
             }
             return;
         }
-        
+
         if (!status.is_processing && status.progress_percentage === 100) {
             if (status.warning) {
                 showMessage(status.warning, 'warning');

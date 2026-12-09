@@ -111,7 +111,7 @@ os.makedirs('templates', exist_ok=True)
 def handle_request_entity_too_large(error):
     """讓過大的上傳請求固定回傳 JSON，避免前端收到 HTML 錯誤頁。"""
     return jsonify({
-        'error': '單一影片超過 2GB 上傳上限，請壓縮或分割影片後重試'
+        'error': '上傳內容超過 2GB 上限（單次請求的總大小），請壓縮或分割影片後重試'
     }), 413
 
 
@@ -696,6 +696,15 @@ def run_dataset_batch(run_id, dataset, videos, processor_options):
                     run_id, video['video_id'], status='completed',
                     session_id=session_id, finished_at=datetime.now()
                 )
+                try:
+                    # 自動帶入該影片標準答案 session 的品質標記
+                    inherited = mongo_manager.apply_gt_quality_flags_to_session(
+                        session_id, video['video_id']
+                    )
+                    if inherited:
+                        print(f"✅ 已從標準答案帶入 {inherited} 筆品質標記 (session {session_id})")
+                except Exception as inherit_error:
+                    print(f"⚠️ 帶入標準答案品質標記失敗: {inherit_error}")
             mongo_manager.update_dataset_run(
                 run_id, completed_videos=completed, failed_videos=failed
             )
@@ -877,6 +886,25 @@ def dataset_videos_api(dataset_id):
         return jsonify({'success': True, 'data': uploaded, 'count': len(uploaded)}), 201
 
 
+@app.route('/api/datasets/<dataset_id>/videos/<video_id>', methods=['PATCH'])
+def rename_dataset_video_api(dataset_id, video_id):
+    """重新命名資料集內的影片。"""
+    if not mongo_manager:
+        return jsonify({'error': 'MongoDB 未啟用'}), 503
+    data = request.get_json(silent=True) or {}
+    new_name = (data.get('new_name') or '').strip()
+    if not new_name:
+        return jsonify({'error': '缺少新名稱'}), 400
+    if len(new_name) > 100:
+        return jsonify({'error': '名稱不可超過 100 個字元'}), 400
+    with dataset_storage_lock:
+        if not mongo_manager.get_dataset(dataset_id):
+            return jsonify({'error': '找不到資料集'}), 404
+        if not mongo_manager.rename_dataset_video(dataset_id, video_id, new_name):
+            return jsonify({'error': '找不到該影片或更新失敗'}), 404
+    return jsonify({'success': True, 'message': '影片名稱更新成功'})
+
+
 @app.route('/api/datasets/<dataset_id>/run', methods=['POST'])
 def start_dataset_run(dataset_id):
     """依序分析資料集內的全部影片。"""
@@ -901,6 +929,20 @@ def start_dataset_run(dataset_id):
         videos = mongo_manager.get_dataset_videos(dataset_id)
         if not videos:
             return jsonify({'error': '資料集內沒有影片'}), 400
+
+        requested_ids = data.get('video_ids')
+        if requested_ids is not None:
+            if not isinstance(requested_ids, list) or not requested_ids:
+                return jsonify({'error': 'video_ids 必須是非空陣列'}), 400
+            id_set = {str(v) for v in requested_ids}
+            available_ids = {video.get('video_id') for video in videos}
+            missing = sorted(id_set - available_ids)
+            if missing:
+                return jsonify({
+                    'error': '包含不屬於此資料集的影片',
+                    'video_ids': missing,
+                }), 400
+            videos = [v for v in videos if v.get('video_id') in id_set]
 
         with dataset_batch_lock:
             if dataset_batch_status['is_running'] or processing_status['is_processing']:
@@ -975,6 +1017,7 @@ def dataset_run_status(run_id):
     return jsonify({
         'success': True,
         'data': serialize_mongodb_value(serialize_dataset_document(run)),
+        'device_notice': get_device_notice(),
     })
 
 
@@ -1456,10 +1499,21 @@ def delete_stream_template(template_id):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+def get_device_notice():
+    """GroundingDINO 已自動從 GPU 切換為 CPU 時回傳提示文字，否則 None。"""
+    try:
+        from inference_screen_crop import get_cpu_fallback_notice
+        return get_cpu_fallback_notice()
+    except Exception:
+        return None
+
+
 @app.route('/status/')
 def get_status():
     """取得處理狀態"""
-    return jsonify(processing_status)
+    status = dict(processing_status)
+    status['device_notice'] = get_device_notice()
+    return jsonify(status)
 
 @app.route('/stop/')
 def stop_processing():
@@ -1585,6 +1639,9 @@ def get_mongodb_medical_values(session_id):
         failure_summary = None
         camera_name = None
         patient_id = None
+        video_name = None
+        dataset_name = None
+        dataset_video_name = None
         if mongo_manager:
             failure_summary = mongo_manager.get_analysis_failure_summary(session_id, model)
             if mongo_manager.db is not None:
@@ -1595,6 +1652,13 @@ def get_mongodb_medical_values(session_id):
                         patient_id = video_analysis.get("patient_id") or video_analysis.get("task_name")
                 except Exception as e:
                     print(f"⚠️ 獲取 video_analysis 資訊失敗: {e}")
+                try:
+                    display_info = mongo_manager.get_video_display_info(session_id)
+                    video_name = display_info.get("video_name")
+                    dataset_name = display_info.get("dataset_name")
+                    dataset_video_name = display_info.get("dataset_video_name")
+                except Exception as e:
+                    print(f"⚠️ 獲取影片顯示資訊失敗: {e}")
 
         return jsonify({
             'success': True,
@@ -1608,7 +1672,10 @@ def get_mongodb_medical_values(session_id):
             'failure_summary': failure_summary,
             'camera_name': camera_name,
             'patient_id': patient_id,
-            'task_name': patient_id
+            'task_name': patient_id,
+            'video_name': video_name,
+            'dataset_name': dataset_name,
+            'dataset_video_name': dataset_video_name
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -1723,6 +1790,11 @@ def export_mongodb_medical_values(session_id):
             'llm_model',
             'has_glare',
             'has_occlusion',
+            'has_blur',
+            'has_no_screen',
+            'has_unknown_device',
+            'has_other',
+            'quality_note',
         ]
         if mode == 'raw':
             header.extend([f'medical_{key}' for key in medical_keys])
@@ -1746,6 +1818,11 @@ def export_mongodb_medical_values(session_id):
                 item.get('llm_model', ''),
                 item.get('has_glare', False),
                 item.get('has_occlusion', False),
+                item.get('has_blur', False),
+                item.get('has_no_screen', False),
+                item.get('has_unknown_device', False),
+                item.get('has_other', False),
+                item.get('quality_note', ''),
             ]
 
             item_medical_values = item.get('medical_values') or {}
@@ -1982,9 +2059,14 @@ def get_all_videos():
     try:
         source_type = request.args.get('type', 'manual') # manual or stream
         search_query = request.args.get('search') # 新增：取得搜尋關鍵字
-        
-        # 將搜尋關鍵字傳遞給 mongo_manager
-        videos = mongo_manager.get_all_videos(source_filter=source_type, search_query=search_query)
+        dataset_id = request.args.get('dataset_id') or None # 新增：依資料集篩選
+
+        # 將搜尋關鍵字與資料集篩選傳遞給 mongo_manager
+        videos = mongo_manager.get_all_videos(
+            source_filter=source_type,
+            search_query=search_query,
+            dataset_id=dataset_id
+        )
         
         # 完整轉換巢狀 BSON 欄位，例如重跑記錄的 rerun_of_video_analysis_id。
         videos = serialize_mongodb_value(videos)
@@ -2084,7 +2166,7 @@ def correct_model():
 
 @app.route('/api/mongodb/mark_quality/', methods=['POST'])
 def mark_quality():
-    """更新反光/遮擋人工標註"""
+    """更新反光/遮擋/模糊與註記人工標註"""
     if not mongo_manager:
         return jsonify({'error': 'MongoDB 未啟用'}), 503
 
@@ -2095,20 +2177,32 @@ def mark_quality():
         if not analysis_id:
             return jsonify({'error': '缺少必要參數 analysis_id'}), 400
 
-        has_glare = data.get('has_glare')
-        has_occlusion = data.get('has_occlusion')
+        flag_fields = ['has_glare', 'has_occlusion', 'has_blur',
+                       'has_no_screen', 'has_unknown_device', 'has_other']
+        flags = {field: data.get(field) for field in flag_fields}
+        quality_note = data.get('quality_note')
 
-        if has_glare is None and has_occlusion is None:
-            return jsonify({'error': '至少要提供 has_glare 或 has_occlusion'}), 400
+        if all(value is None for value in flags.values()) and quality_note is None:
+            return jsonify({'error': '至少要提供一個品質標記欄位或 quality_note'}), 400
 
         success = mongo_manager.update_quality_flags(
             analysis_id=analysis_id,
-            has_glare=has_glare,
-            has_occlusion=has_occlusion
+            quality_note=quality_note,
+            **flags
         )
 
         if success:
-            return jsonify({'success': True, 'message': '畫面品質標註已更新'})
+            propagated = 0
+            try:
+                # 標準答案 session 上的標記同步到同影片的其他 session
+                propagated = mongo_manager.propagate_quality_flags_from_gt(analysis_id)
+            except Exception as sync_error:
+                print(f"⚠️ 同步 GT 品質標記失敗: {sync_error}")
+            return jsonify({
+                'success': True,
+                'message': '畫面品質標註已更新',
+                'propagated_count': propagated,
+            })
         return jsonify({'error': '更新資料庫失敗'}), 500
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -2235,9 +2329,48 @@ def reanalyze_image():
                 print("⚠️ 儲存重新分析結果到 MongoDB 失敗")
         
         return jsonify(result)
-        
+
     except Exception as e:
         print(f"❌ 重新分析失敗: {e}")
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/mongodb/save_reanalysis/', methods=['POST'])
+def save_reanalysis():
+    """把前端已取得的重新分析結果存入資料庫（不重跑 LLM）。"""
+    if not mongo_manager:
+        return jsonify({'error': 'MongoDB 未啟用'}), 503
+    try:
+        data = request.get_json() or {}
+        frame_result_id = data.get('frame_result_id')
+        original_screen_number = data.get('original_screen_number')
+        screen_number = data.get('screen_number')
+        image_path = data.get('image_path') or ''
+        analysis_result = data.get('analysis_result')
+        llm_model = data.get('llm_model')
+
+        if (not frame_result_id or original_screen_number is None
+                or not isinstance(analysis_result, dict) or not llm_model):
+            return jsonify({'error': '缺少必要參數'}), 400
+
+        if image_path.startswith('./analysis/'):
+            image_path = image_path.replace('./analysis/', 'video_screen_analysis/', 1)
+        elif image_path.startswith('/analysis/'):
+            image_path = image_path.replace('/analysis/', 'video_screen_analysis/', 1)
+        elif image_path.startswith('./'):
+            image_path = image_path.replace('./', '', 1)
+
+        success = mongo_manager.save_single_screen_analysis(
+            frame_result_id=frame_result_id,
+            original_screen_number=original_screen_number,
+            screen_number=screen_number if screen_number is not None else original_screen_number,
+            screen_image_path=image_path,
+            analysis_result=analysis_result,
+            llm_model=llm_model,
+        )
+        if success:
+            return jsonify({'success': True, 'message': '重新分析結果已儲存'})
+        return jsonify({'error': '儲存失敗'}), 500
+    except Exception as e:
         return jsonify({'error': str(e)}), 500
 
 # 設備模板管理 API
