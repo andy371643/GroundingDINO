@@ -258,17 +258,47 @@ def load_model(model_config_path, model_checkpoint_path, cpu_only=False):
     return model
 
 
+# GPU 推論失敗時自動退回 CPU 的狀態（供 web 介面顯示提示）
+_GPU_FALLBACK_TO_CPU = False
+_GPU_FALLBACK_REASON = None
+
+
+def get_cpu_fallback_notice():
+    """GPU 已自動切換為 CPU 時回傳說明文字，否則回傳 None。"""
+    if _GPU_FALLBACK_TO_CPU:
+        return (
+            "⚠️ GPU 推論失敗，GroundingDINO 已自動切換為 CPU 模式（速度較慢）。"
+            f"原因：{_GPU_FALLBACK_REASON}"
+        )
+    return None
+
+
 def get_grounding_output(model, image, caption, box_threshold, text_threshold=None, with_logits=True, cpu_only=False, token_spans=None):
+    global _GPU_FALLBACK_TO_CPU, _GPU_FALLBACK_REASON
     assert text_threshold is not None or token_spans is not None, "text_threshould and token_spans should not be None at the same time!"
     caption = caption.lower()
     caption = caption.strip()
     if not caption.endswith("."):
         caption = caption + "."
-    device = "cuda" if not cpu_only else "cpu"
+    device = "cuda" if not cpu_only and not _GPU_FALLBACK_TO_CPU else "cpu"
     model = model.to(device)
     image = image.to(device)
-    with torch.no_grad():
-        outputs = model(image[None], captions=[caption])
+    try:
+        with torch.no_grad():
+            outputs = model(image[None], captions=[caption])
+    except RuntimeError as gpu_error:
+        if device == "cpu":
+            raise
+        # GPU 路徑失敗（如 CUDA/cuBLAS 錯誤、_C 擴充與 torch 不合）：
+        # 自動切換為 CPU 重試，之後的呼叫都直接走 CPU，並留下提示給 web 介面。
+        _GPU_FALLBACK_TO_CPU = True
+        _GPU_FALLBACK_REASON = str(gpu_error).split("\n")[0][:200]
+        print(f"⚠️ GPU 推論失敗，自動切換為 CPU 模式（速度較慢）。原因：{_GPU_FALLBACK_REASON}")
+        device = "cpu"
+        model = model.to(device)
+        image = image.to(device)
+        with torch.no_grad():
+            outputs = model(image[None], captions=[caption])
     logits = outputs["pred_logits"].sigmoid()[0]  # (nq, 256)
     boxes = outputs["pred_boxes"][0]  # (nq, 4)
 
