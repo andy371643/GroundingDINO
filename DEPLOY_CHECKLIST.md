@@ -44,8 +44,7 @@ git diff --stat  <設備commit>  origin/uiagent_with_newwidget        # 動到�
   - 資料集評估：多偵測到的畫面也拿人工校正值來計分
   - GPU 推論失敗時 GroundingDINO 自動改用 CPU，網頁上會顯示提示
   - `run.sh`：`/usr/local/cuda/lib64` 必須排在 conda lib 前面（修正 cuBLAS 初始化失敗）
-  - `device_templates/`：新增 7 個儀器型號。**空檔案是刻意的**：檔名就是標準儀器名稱，`normalize_device_name()` 用檔名做模糊比對
-- **11 月**：依儀器類型選 OCR 模板；校正過的 session 可指定為標準答案
+- **11 月**：依儀器類型選 OCR 模板（程式邏輯；模板檔案本身不隨部署更新，見第 4 節）；校正過的 session 可指定為標準答案
 - **10 月**：資料集標準答案評估、Gemini OCR 資料集匯出；畫面去重、儀器名稱正規化；串流卡片修正
 - **9 月**：以病人為單位延續串流、Camera 時間範圍複合索引、資料集批次分析、API key 設定集中、詳情頁無限捲動、新增模型 ID
 - **7–8 月**：串流全域分析間隔＋排程開始時間、上傳影片分析後自動清理、CSV 檔名改用任務名稱
@@ -72,6 +71,8 @@ git diff --stat  <設備commit>  origin/uiagent_with_newwidget        # 動到�
 
 ## 3. 不在 git 裡、要另外搬的東西
 
+**`device_templates/`（儀器型號模板）不隨部署更新**：每台設備保留自己的模板。repo 裡的模板只是本機的參考版本，更新時依第 4 節先備份、再還原。
+
 | 項目 | 位置 | 怎麼處理 |
 |---|---|---|
 | GroundingDINO 權重 | `groundingdino_swint_ogc.pth` | 從現有設備複製 |
@@ -94,10 +95,12 @@ git diff --stat  <設備commit>  origin/uiagent_with_newwidget        # 動到�
 
 ```bash
 cd <repo>
+cp -a device_templates ~/device_templates.bak   # 儀器型號模板不隨部署更新：先備份設備自己的模板
 git stash            # 只有設備上有本機修改時才需要
 git fetch origin
 git checkout uiagent_with_newwidget
 git pull --ff-only origin uiagent_with_newwidget
+rsync -a --delete ~/device_templates.bak/ device_templates/   # 還原設備自己的模板
 
 # 依賴（只有第 1 節的 diff 動到對應檔案時才需要）
 conda activate webapp_mongo_gpu && pip install -r requirements.txt

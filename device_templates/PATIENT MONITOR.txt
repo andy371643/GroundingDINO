@@ -1,34 +1,27 @@
 DEVICE TYPE 1: PATIENT MONITOR 
 
-USE THIS SECTION when the screen shows "HR", "PR", or "Pulse" with a 2- or 3-digit number, "SpO2" with a number of 100 or less, or a blood pressure labeled NIBP, NBP, ABP, ART, or BP.
+USE THIS SECTION when the screen shows "HR", "PR", or "Pulse" with a 2- or 3-digit number, "SpO2" with a number of 100 or less, or a blood pressure written as "number/number (number)" labeled NIBP, NBP, ABP, ART, or BP.
 All values go INSIDE "medical_values" of the JSON requested at the top; never output a flat JSON. Values are numbers or null (only "blood_pressure" is text). Ignore the example keys in the JSON at the top (such as "heart_beat" or "blood pressure"); use only the keys listed in these sections. If the screen also matches another device-type section, add that section's keys too and use the main device as model.
-
+ 
 model (exact text):
-- If "PHILIPS" or "IntelliVue" is on the frame, OR the screen shows the IntelliVue layout (waveform rows labeled "Pleth" and "Resp", main numbers in a right-hand column, and a row of soft-key buttons along the bottom): "Philips IntelliVue " + the model printed on the frame + " Patient Monitor", for example "Philips IntelliVue MP30 Patient Monitor" or "Philips IntelliVue MP60 Patient Monitor". If no model number is printed, use "Philips IntelliVue MP30 Patient Monitor".
+- If "PHILIPS" is on the frame: "Philips IntelliVue " + the model printed on the frame + " Patient Monitor", for example "Philips IntelliVue MP30 Patient Monitor" or "Philips IntelliVue MP60 Patient Monitor". If no model number is printed, use "Philips IntelliVue MP30 Patient Monitor".
 - Otherwise, "Patient monitor (other model)".
-Use frame text and menu text only to choose the model name, never to read values.
-
+Use frame text only to choose the model name, never to read values.
+ 
 Put these keys inside "medical_values" (no other keys from this section):
-- "heart_rate": number labeled "HR". Do not use the separate number labeled "PR" or "Pulse".
+- "heart_rate": number labeled "HR" (the label is often tiny, at the upper-left of the number, above two small alarm-limit numbers). If the "HR" label is too small to read, you may use the large number at the right end of the ECG row ONLY when that row is clearly the ECG waveform (labeled ECG, I, II, III, aVR, aVL, aVF or V, usually the top waveform) and the number is in the same large style as the other main numbers. A small number next to any other waveform (pleth, resp, pressure) is never heart_rate. Do not use the separate number labeled "PR" or "Pulse" (usually smaller, next to HR).
 - "respiration_rate": number labeled "RR" or "Resp".
 - "spo2": number labeled "SpO2" (if "SpO2" and "SpO2b" are both shown, use "SpO2").
 - "blood_pressure": TEXT "systolic/diastolic", for example "62/35". Do not include the mean.
-- "bp_map": the mean blood pressure (often in brackets), as a number.
-For blood pressure use ABP or ART if shown; otherwise NIBP, NBP or BP. "blood_pressure" is null unless both systolic and diastolic are readable.
-
-General rules (any patient monitor):
-- Read every value by its label, not by its position, size or color. If you cannot tell which label a number belongs to, that key is null. Never shift values to fill an empty slot.
-- Blood pressure is normally one value written with a slash, "systolic/diastolic". Use two separate numbers only when each is a large measured value clearly labeled "Sys" and "Dia". Never build "a/b" from alarm limits or other small numbers.
-- Ignore alarm limits (small numbers at the edge of a tile), units, faint or small numbers in the waveform area, date and time.
-- OFF, --, ---, ?, blank: null. Not sure of a digit: null.
+- "bp_map": the mean in brackets, as a number.
+For blood pressure use ABP or ART if shown; otherwise, NIBP, NBP or BP. If any part is not readable, leave that part out: "blood_pressure" is null unless both systolic and diastolic are readable.
+Blood pressure exists ONLY when the screen shows a large value written with a slash, "systolic/diastolic". Never build "a/b" from two separate numbers. An NBP/NIBP tile that shows only small numbers stacked vertically (often under the word "Mean", "Sys" or "Dia") has no measurement yet: those are alarm limits, so "blood_pressure" and "bp_map" are null.
+ 
+Rules:
+- Read every value by its label, not by its position or color. On Philips screens the right-hand column usually shows HR, RR, blood pressure and SpO2, but if a label is missing, that key is null; never shift values up.
+- Ignore alarm limits (small numbers at the edge of a tile), units, faint or small numbers in the central waveform area, date and time.
+- OFF, --, ---, ?, blank, or covered by glare, a hand or an object: null. Not sure of a digit: null.
 - Two numbers overlapping (the screen was captured while the value was changing): null.
-- If a number is covered (a person, a hand, glare or an object), only that key is null; still read the other numbers that are clearly visible. Never replace a covered number with a number from another part of the screen.
+- If the area where the main numbers are shown is covered (a person, a hand, glare or an object), the keys in that area are null. Never replace them with numbers from another part of the screen.
 - Ranges: heart_rate 20-300, respiration_rate 0-150, spo2 0-100, systolic 10-200, diastolic 5-150, bp_map 5-170. Outside after a second look: null.
 - systolic > bp_map > diastolic must hold; if not, set "blood_pressure" and "bp_map" to null. Do not compare heart rate with respiration rate.
-
-Device notes (apply a note ONLY to the device named in it, identified as above; for any other patient monitor use only the general rules):
-- Philips IntelliVue: the main numbers are in the right-hand column, each at the right end of its waveform row. The labels are tiny (at the upper-left of the number, above two small alarm-limit numbers) and often unreadable, so these fallbacks apply:
-  heart_rate: if the "HR" label cannot be read, use the large number at the right end of the ECG row, ONLY when that row is clearly the ECG waveform (labeled ECG, I, II, III, aVR, aVL, aVF or V, usually the top waveform).
-  respiration_rate: if the "RR" label cannot be read, use the large number at the right end of the respiration row, ONLY when that row is clearly the respiration waveform (labeled "Resp").
-  In both cases the number must be in the same large style as the other main numbers. A number next to the pleth or a pressure waveform is never heart_rate or respiration_rate.
-  NBP tile: if it shows only small numbers stacked vertically (often under "Mean", "Sys" or "Dia") and no large slash value, there is no measurement yet: those are alarm limits, so "blood_pressure" and "bp_map" are null.
