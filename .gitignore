@@ -177,3 +177,15 @@ mongosh-2.1.1-linux-x64/
 
 # query_engine alias tables are source, not data (caught by the data/ rule above)
 !query_engine/nicu_qe/data/
+
+# 病房影像、影片與資料庫資料：一律不進 git
+test_monitoring_verification/
+medSample/
+/*.jpg
+/*.jpeg
+/*.png
+*.mp4
+*.avi
+*.mov
+*.wt
+*.bson
